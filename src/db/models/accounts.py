@@ -3,7 +3,10 @@ import uuid
 from db.session import Base
 from sqlalchemy import BigInteger, Text
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from db.models.account_subjects import AccountSubject
 
 
 class Account(Base):
@@ -18,3 +21,6 @@ class Account(Base):
         BigInteger, unique=True, nullable=True)  # NULL, пока аккаунт не привязан к дневнику.
     access_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     refresh_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    routes: Mapped[list["AccountSubject"]] = relationship(
+        back_populates="account", passive_deletes=True)

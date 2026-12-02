@@ -1,7 +1,10 @@
-"""Связующие таблицы многие-ко-многим.
+"""Связующая таблица «ученик ↔ группа».
+
+Таблица вынесена отдельно, потому что нужна и `User`, и `StudyGroup`:
+держать её в одном из модулей — значит получить циклический импорт.
 """
 
-from sqlalchemy import Column, ForeignKey, Integer, Table
+from sqlalchemy import Column, ForeignKey, Table
 from sqlalchemy.dialects.postgresql import UUID
 
 from db.session import Base
@@ -17,22 +20,4 @@ user_groups = Table(
     Column("group_id", UUID(as_uuid=True),
            ForeignKey("study_groups.id", ondelete="CASCADE"),
            primary_key=True, index=True),
-)
-
-
-# Маршрутизация уроков: предмет из конкретного аккаунта попадает в группу.
-# Один аккаунт обслуживает несколько групп, поэтому запрос к API делается
-# один раз, а уроки раскладываются по маршрутам.
-account_subjects = Table(
-    "account_subjects",
-    Base.metadata,
-    Column("account_id", UUID(as_uuid=True),
-           ForeignKey("accounts.id", ondelete="CASCADE"),
-           primary_key=True),
-    Column("subject_id", Integer,
-           ForeignKey("subjects.id", ondelete="CASCADE"),
-           primary_key=True),
-    Column("group_id", UUID(as_uuid=True),
-           ForeignKey("study_groups.id", ondelete="CASCADE"),
-           nullable=False, index=True),
 )

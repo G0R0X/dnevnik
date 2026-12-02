@@ -6,8 +6,8 @@ from sqlalchemy import ForeignKey, Index, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from study_groups import StudyGroup
-    from subjects import Subject
+    from db.models.study_groups import StudyGroup
+    from db.models.subjects import Subject
 
 
 class Schedule(Base):
@@ -18,7 +18,8 @@ class Schedule(Base):
         UUID(as_uuid=True), ForeignKey("study_groups.id", ondelete="CASCADE"))
     weekday: Mapped[int]
     lesson_number: Mapped[int]
-    subject_id: Mapped[int] = mapped_column(ForeignKey("subjects.id"))
+    subject_id: Mapped[int] = mapped_column(
+        ForeignKey("subjects.id", ondelete="CASCADE"))
 
     subject: Mapped["Subject"] = relationship(back_populates="schedules")
     group: Mapped["StudyGroup"] = relationship(back_populates="schedules")

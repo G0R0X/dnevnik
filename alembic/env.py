@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 import db.models.associations     # noqa: F401  — эти импорты регистрируют таблицы
+import db.models.account_subjects  # noqa: F401
 import db.models.homeworks        # noqa: F401
 import db.models.homework_files   # noqa: F401
 import db.models.homework_links   # noqa: F401

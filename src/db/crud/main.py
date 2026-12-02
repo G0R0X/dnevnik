@@ -2,8 +2,7 @@ from collections import defaultdict
 import asyncio
 import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
-from db.models import accounts, classes, group_textbooks, homeworks, homework_files, homework_links, homework_tasks, schedule, study_groups, subjects, users
-from db.models.associations import account_subjects
+from db.models import account_subjects, accounts, classes, group_textbooks, homeworks, homework_files, homework_links, homework_tasks, schedule, study_groups, subjects, users
 from db.models.homework_tasks import TaskStatus
 from sqlalchemy import select, and_, delete
 from sqlalchemy.orm import selectinload
@@ -65,10 +64,10 @@ async def get_accounts(session: AsyncSession) -> list[accounts.Account]:
 async def get_account_routes(session: AsyncSession, account_id: uuid.UUID) -> dict[int, study_groups.StudyGroup]:
     """Маршруты аккаунта: предмет -> группа, куда попадают его уроки."""
     result = await session.execute(
-        select(account_subjects.c.subject_id, study_groups.StudyGroup)
-        .join(study_groups.StudyGroup,
-              study_groups.StudyGroup.id == account_subjects.c.group_id)
-        .where(account_subjects.c.account_id == account_id)
+        select(account_subjects.AccountSubject.subject_id,
+               study_groups.StudyGroup)
+        .join(account_subjects.AccountSubject.group)
+        .where(account_subjects.AccountSubject.account_id == account_id)
     )
     return {subject_id: group for subject_id, group in result}
 

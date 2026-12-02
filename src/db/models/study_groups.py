@@ -6,11 +6,12 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from classes import Class
-    from group_textbooks import GroupTextbook
-    from homeworks import Homework
-    from schedule import Schedule
-    from users import User
+    from db.models.account_subjects import AccountSubject
+    from db.models.classes import Class
+    from db.models.group_textbooks import GroupTextbook
+    from db.models.homeworks import Homework
+    from db.models.schedule import Schedule
+    from db.models.users import User
 
 from db.models.associations import user_groups
 
@@ -31,11 +32,13 @@ class StudyGroup(Base):
     users: Mapped[list["User"]] = relationship(
         back_populates="groups", secondary=user_groups)
     schedules: Mapped[list["Schedule"]] = relationship(
-        back_populates="group")
+        back_populates="group", passive_deletes=True)
     homeworks: Mapped[list["Homework"]] = relationship(
-        back_populates="group")
+        back_populates="group", passive_deletes=True)
     textbooks: Mapped[list["GroupTextbook"]] = relationship(
-        back_populates="group")
+        back_populates="group", cascade="all, delete-orphan")
+    routes: Mapped[list["AccountSubject"]] = relationship(
+        back_populates="group", passive_deletes=True)
 
     __table_args__ = (
         UniqueConstraint("class_id", "title", name="uq_study_group_title"),

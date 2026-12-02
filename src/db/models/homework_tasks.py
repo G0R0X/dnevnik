@@ -5,7 +5,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy import ForeignKey, Enum, Text
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from homeworks import Homework
+    from db.models.homeworks import Homework
 
 
 class TaskStatus(StrEnum):
@@ -23,7 +23,7 @@ class HomeworkTask(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     homework_id: Mapped[int] = mapped_column(
-        ForeignKey("homeworks.id"), index=True)
+        ForeignKey("homeworks.id", ondelete="CASCADE"), index=True)
     instruction: Mapped[str] = mapped_column(Text)
     status: Mapped[TaskStatus] = mapped_column(
         Enum(TaskStatus, values_callable=enum_values),

@@ -6,8 +6,8 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from study_groups import StudyGroup
-    from users import User
+    from db.models.study_groups import StudyGroup
+    from db.models.users import User
 
 
 class Class(Base):
@@ -20,5 +20,5 @@ class Class(Base):
     title: Mapped[str] = mapped_column(Text, unique=True)
 
     groups: Mapped[list["StudyGroup"]] = relationship(
-        back_populates="class_")
+        back_populates="class_", passive_deletes=True)
     users: Mapped[list["User"]] = relationship(back_populates="class_")
