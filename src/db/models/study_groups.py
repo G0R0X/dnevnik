@@ -1,0 +1,42 @@
+import uuid
+
+from db.session import Base
+from sqlalchemy import ForeignKey, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from classes import Class
+    from group_textbooks import GroupTextbook
+    from homeworks import Homework
+    from schedule import Schedule
+    from users import User
+
+from db.models.associations import user_groups
+
+
+class StudyGroup(Base):
+    """Группа внутри класса: физмат, биохим, английский 1, общие уроки."""
+
+    __tablename__ = "study_groups"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    class_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("classes.id", ondelete="CASCADE"),
+        index=True)
+    title: Mapped[str] = mapped_column(Text)
+
+    class_: Mapped["Class"] = relationship(back_populates="groups")
+    users: Mapped[list["User"]] = relationship(
+        back_populates="groups", secondary=user_groups)
+    schedules: Mapped[list["Schedule"]] = relationship(
+        back_populates="group")
+    homeworks: Mapped[list["Homework"]] = relationship(
+        back_populates="group")
+    textbooks: Mapped[list["GroupTextbook"]] = relationship(
+        back_populates="group")
+
+    __table_args__ = (
+        UniqueConstraint("class_id", "title", name="uq_study_group_title"),
+    )

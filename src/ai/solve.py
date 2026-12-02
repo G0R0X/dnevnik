@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from ai import promts
 from ai.client import aiclient
 from ai.page_text import get_pages_text
-from db.crud.main import get_homework, get_homework_task, get_materials, get_subject, save_task_solution
+from db.crud.main import get_homework, get_homework_task, get_homework_textbook_path, get_materials, get_subject, save_task_solution
 from db.models.homework_tasks import TaskStatus
 from db.session import SessionLocal
 from file_handling.main import (
@@ -108,7 +108,7 @@ async def load_solve_context(task_id: int) -> SolveContext | None:
             return None
         homework = await get_homework(session, task.homework_id)
         subject = await get_subject(session, homework.subject_id)
-        textbook_path = subject.textbook_path if subject else None
+        textbook_path = await get_homework_textbook_path(session, homework.id)
         is_retell = task.status == TaskStatus.RETELL
 
         # Для пересказа не нужны ни вложения, ни картинки страниц: текст
@@ -128,7 +128,7 @@ async def load_solve_context(task_id: int) -> SolveContext | None:
         return SolveContext(
             instruction=task.instruction,
             targets=list(task.targets or []),
-            subject_name=(subject.name_ru or subject.name) if subject else "",
+            subject_name=subject.name_ru if subject else "",
             materials=materials,
             status=task.status,
             textbook_path=textbook_path,

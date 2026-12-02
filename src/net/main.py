@@ -1,5 +1,5 @@
 from pathlib import Path
-from db.crud.main import get_homeworks_by_kiasuo_ids, get_subject_ids_by_name, write_homeworks
+from db.crud.main import get_account_routes, get_accounts, get_homeworks_by_kiasuo_ids, get_subject_ids_by_name, save_account_tokens, write_homeworks
 from net.schemas import ScheduleResponse, Lesson, Homework
 from dotenv import load_dotenv
 import asyncio
@@ -11,7 +11,7 @@ import os
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import date, timedelta
 from ai.prepare import prepare_homework
-from file_handling.main import HOMEWORK_DIR, PROJECT_ROOT
+from file_handling.main import HOMEWORK_DIR
 import re
 import time
 load_dotenv()
@@ -22,29 +22,17 @@ logger = logging.getLogger(__name__)
 url_refresh = "https://diaryapi.kiasuo.ru/diary/refresh"
 
 
-def update_env(updates: dict[str, str], path: Path | None = None) -> None:
-    env_path = Path(path) if path else PROJECT_ROOT / ".env"
-    lines = (env_path.read_text(encoding="utf-8").splitlines()
-             if env_path.exists() else [])
-    result = []
-    replaced = set()
-    for line in lines:
-        key = line.split("=", 1)[0].strip() if "=" in line else None
-        if key in updates:
-            result.append(f"{key}={updates[key]}")
-            replaced.add(key)
-        else:
-            result.append(line)
-    result.extend(f"{key}={value}"
-                  for key, value in updates.items() if key not in replaced)
-    env_path.write_text("\n".join(result) + "\n", encoding="utf-8")
-
-
 class Token():
-    def __init__(self):
-        self.access_token = os.getenv("ACCESS_TOKEN")
+    """Токены одного аккаунта.
 
-        self.refresh_token = os.getenv("REFRESH_TOKEN")
+    `on_update` сохраняет новую пару в БД: без этого следующий синк через
+    20 минут прочитал бы старые токены из таблицы accounts.
+    """
+
+    def __init__(self, access_token: str, refresh_token: str, on_update=None):
+        self.access_token = access_token
+        self.refresh_token = refresh_token
+        self.on_update = on_update
 
     async def refresh(self, session: ClientSession):
         async with session.post(url_refresh, data={"refresh-token": f"{self.refresh_token}"}, headers={"Authorization": f"Bearer {self.access_token}"}) as resp:
@@ -63,18 +51,8 @@ class Token():
 
             self.access_token = acc
             self.refresh_token = ref
-
-            # os.environ обновляем вместе с файлом: синк создаёт новый Token()
-            # на каждый прогон, и без этого через 20 минут он прочитал бы
-            # стартовые (уже недействительные) токены из окружения.
-            os.environ["ACCESS_TOKEN"] = acc
-            os.environ["REFRESH_TOKEN"] = ref
-            try:
-                update_env({"ACCESS_TOKEN": acc, "REFRESH_TOKEN": ref})
-            except OSError as error:
-                # Файл только для чтения (контейнер): в этом процессе токены
-                # уже обновлены, но после перезапуска понадобится свежий .env.
-                logger.warning("не удалось записать токены в .env: %s", error)
+            if self.on_update is not None:
+                await self.on_update(acc, ref)
 
 
 def year_and_week(day: date) -> tuple[int, int]:
@@ -82,16 +60,16 @@ def year_and_week(day: date) -> tuple[int, int]:
     return iso[0], iso[1]
 
 
-def get_url_for_week(year: int, week: int) -> str:
-    diary_id = os.getenv("DIARY_ID")
+def get_url_for_week(year: int, week: int, diary_id: int | None = None) -> str:
+    diary_id = diary_id or os.getenv("DIARY_ID")
     if not diary_id:
         raise RuntimeError("DIARY_ID не задан — добавь id дневника в .env")
     return (f"https://diaryapi.kiasuo.ru/diary/api/schedule"
             f"?id={diary_id}&week={week}&year={year}")
 
 
-async def get_data_for_week(year: int, week: int, token: Token, session: ClientSession) -> ScheduleResponse:
-    url = get_url_for_week(year, week)
+async def get_data_for_week(year: int, week: int, token: Token, session: ClientSession, diary_id: int | None = None) -> ScheduleResponse:
+    url = get_url_for_week(year, week, diary_id)
     for _ in range(2):
         async with session.get(url, headers={"Authorization": f"Bearer {token.access_token}"}) as response:
             if response.status == 401:
@@ -103,9 +81,9 @@ async def get_data_for_week(year: int, week: int, token: Token, session: ClientS
             return result
 
 
-async def get_data_for_day(day: date, token: Token, session, data: ScheduleResponse | None = None) -> list[Lesson]:
+async def get_data_for_day(day: date, token: Token, session, data: ScheduleResponse | None = None, diary_id: int | None = None) -> list[Lesson]:
     if data is None:
-        data = await get_data_for_week(*year_and_week(day), token, session)
+        data = await get_data_for_week(*year_and_week(day), token, session, diary_id)
     lessons = []
     for lesson in data.schedule:
         if lesson.lesson_date == day:
@@ -113,14 +91,14 @@ async def get_data_for_day(day: date, token: Token, session, data: ScheduleRespo
     return lessons
 
 
-async def get_homework_for_week(year, week, token, http_session, subject_ids: dict[str, int]):
+async def get_homework_for_week(year, week, token, http_session, subject_ids: dict[str, int], diary_id: int | None = None):
     homs = []
 
     downloaded_weeks = {}
     downloaded_days = {}
     unique_homeworks = set()
 
-    data = await get_data_for_week(year, week, token, http_session)
+    data = await get_data_for_week(year, week, token, http_session, diary_id)
     downloaded_weeks[(year, week)] = data
     for h in data.homeworks:
         homework_year, homework_week = year_and_week(h.lesson_date)
@@ -128,12 +106,12 @@ async def get_homework_for_week(year, week, token, http_session, subject_ids: di
         if h.lesson_date in downloaded_days:
             data_for_day = downloaded_days[h.lesson_date]
         elif (homework_year, homework_week) in downloaded_weeks:
-            data_for_day = await get_data_for_day(h.lesson_date, token, http_session, downloaded_weeks[(homework_year, homework_week)])
+            data_for_day = await get_data_for_day(h.lesson_date, token, http_session, downloaded_weeks[(homework_year, homework_week)], diary_id)
             downloaded_days[h.lesson_date] = data_for_day
         else:
-            data_for_week = await get_data_for_week(homework_year, homework_week, token, http_session)
+            data_for_week = await get_data_for_week(homework_year, homework_week, token, http_session, diary_id)
             downloaded_weeks[(homework_year, homework_week)] = data_for_week
-            data_for_day = await get_data_for_day(h.lesson_date, token, http_session, data_for_week)
+            data_for_day = await get_data_for_day(h.lesson_date, token, http_session, data_for_week, diary_id)
             downloaded_days[h.lesson_date] = data_for_day
 
         sub = None
@@ -164,14 +142,21 @@ async def get_homework_for_week(year, week, token, http_session, subject_ids: di
     return homs
 
 
-async def write_new_data(year: int, week: int, token: Token, http_session: ClientSession, db_session: AsyncSession):
-    """Догружает неделю: новые ДЗ добавляет, у старых обновляет даты и текст."""
+async def write_new_data(year: int, week: int, token: Token, http_session: ClientSession, db_session: AsyncSession, account, routes):
+    """Догружает неделю аккаунта: новые ДЗ добавляет, у старых обновляет даты и текст.
+
+    `routes` — маршруты аккаунта (предмет -> группа): ДЗ получает ту группу,
+    в которую попал его предмет. Предмет без маршрута пропускается: иначе
+    урок исчез бы из бота молча или попал не туда.
+    """
     subject_ids = await get_subject_ids_by_name(db_session)
     data_from_api = await get_homework_for_week(
-        year, week, token, http_session, subject_ids)
+        year, week, token, http_session, subject_ids, account.diary_id)
     data_from_api_dict = {d.kiasuo_id: d for d in data_from_api}
     existing = await get_homeworks_by_kiasuo_ids(
         db_session, data_from_api_dict)
+    unrouted: set[int] = set()
+    group_titles = {group.id: group.title for group in routes.values()}
     for kiasuo_id, homework in existing.items():
         api_homework = data_from_api_dict[kiasuo_id]
         # Даты в дневнике правят задним числом, поэтому перезаписываем
@@ -179,8 +164,31 @@ async def write_new_data(year: int, week: int, token: Token, http_session: Clien
         homework.lesson_date = api_homework.lesson_date
         homework.check_at = api_homework.check_at
         homework.text = api_homework.text
-    homs = [hw for kiasuo_id, hw in data_from_api_dict.items()
-            if kiasuo_id not in existing]
+        group = routes.get(homework.subject_id)
+        if group is None:
+            unrouted.add(homework.subject_id)
+            continue
+        if homework.group_id != group.id:
+            # Одно kiasuo_id пришло из двух аккаунтов, а маршруты разошлись.
+            # Молча переносить нельзя: тогда ДЗ пропадёт у прежней группы.
+            logger.warning(
+                "ДЗ %d: привязано к группе «%s», маршрут ведёт в «%s» — "
+                "группу не меняю", homework.id,
+                group_titles.get(homework.group_id, homework.group_id),
+                group.title)
+    homs = []
+    for kiasuo_id, homework in data_from_api_dict.items():
+        if kiasuo_id in existing:
+            continue
+        group = routes.get(homework.subject_id)
+        if group is None:
+            unrouted.add(homework.subject_id)
+            continue
+        homework.group_id = group.id
+        homs.append(homework)
+    for subject_id in unrouted:
+        logger.warning("аккаунт %s: для предмета %d нет маршрута, ДЗ пропущены",
+                       account.title, subject_id)
     await write_homeworks(homs, db_session, http_session)
     return homs
 
@@ -239,20 +247,50 @@ def last_current_next_weeks(today: date | None = None) -> list[tuple[int, int]]:
             for offset in (-1, 0, 1)]
 
 
+def _token_saver(account_id):
+    """Сохраняет обновлённую пару токенов аккаунта в БД."""
+    async def save(access_token: str, refresh_token: str) -> None:
+        async with SessionLocal() as session:
+            await save_account_tokens(
+                session, account_id, access_token, refresh_token)
+    return save
+
+
 async def sync_weeks(weeks: list[tuple[int, int]] | None = None, prepare: bool = True) -> list[homeworks.Homework]:
     weeks = weeks or last_current_next_weeks()
     names = ", ".join(f"{year}-W{week:02d}" for year, week in weeks)
     logger.info("синк недель: %s", names)
     started = time.monotonic()
 
-    tkn = Token()
-    homs = []
+    # Одно ДЗ может прийти из нескольких аккаунтов: готовим его один раз.
+    new_homeworks: dict[int, homeworks.Homework] = {}
     async with ClientSession() as http_session:
         async with SessionLocal() as db_session:
-            for year, week in weeks:
-                homs.extend(await write_new_data(
-                    year, week, tkn, http_session, db_session))
+            accounts = await get_accounts(db_session)
+            if not accounts:
+                logger.warning("нет аккаунтов — синхронизировать нечего")
+            for account in accounts:
+                if not account.diary_id:
+                    logger.warning("аккаунт %s: не привязан к дневнику",
+                                   account.title)
+                    continue
+                if not account.access_token or not account.refresh_token:
+                    logger.warning("аккаунт %s: нет токенов", account.title)
+                    continue
+                routes = await get_account_routes(db_session, account.id)
+                if not routes:
+                    logger.warning("аккаунт %s: нет маршрутов предметов",
+                                   account.title)
+                    continue
+                tkn = Token(account.access_token, account.refresh_token,
+                            _token_saver(account.id))
+                for year, week in weeks:
+                    homs = await write_new_data(
+                        year, week, tkn, http_session, db_session,
+                        account, routes)
+                    new_homeworks.update((hw.id, hw) for hw in homs)
 
+    homs = list(new_homeworks.values())
     logger.info("синк недель %s: новых ДЗ %d, %.1f с",
                 names, len(homs), time.monotonic() - started)
 

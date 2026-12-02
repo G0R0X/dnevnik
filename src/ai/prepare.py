@@ -6,6 +6,7 @@ from db.models.homework_tasks import HomeworkTask, TaskStatus
 from db.crud.main import (
     get_homework,
     get_homework_tasks,
+    get_homework_textbook_path,
     get_materials,
     get_subject,
     rewrite_homework_tasks,
@@ -226,10 +227,11 @@ async def prepare_homework(homework_id: int, force: bool = False) -> list[Homewo
         files, links = await get_materials(session, homework_id)
 
         homework_text = homework.text
-        subject_name = (subject.name_ru or subject.name) if subject else ""
+        subject_name = subject.name_ru if subject else ""
         # Дальше работаем с простыми значениями: ORM-объекты вне сессии
         # трогать нельзя.
-        textbook_path = subject.textbook_path if subject else None
+        textbook_path = (await get_homework_textbook_path(session, homework_id)
+                         if subject else None)
         has_files = bool(files)
 
         materials = []

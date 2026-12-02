@@ -1,7 +1,9 @@
 from collections import defaultdict
 import asyncio
+import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
-from db.models import homeworks, homework_files, homework_links, homework_tasks, schedule, subjects
+from db.models import accounts, classes, group_textbooks, homeworks, homework_files, homework_links, homework_tasks, schedule, study_groups, subjects, users
+from db.models.associations import account_subjects
 from db.models.homework_tasks import TaskStatus
 from sqlalchemy import select, and_, delete
 from sqlalchemy.orm import selectinload
@@ -33,18 +35,192 @@ async def get_homeworks_by_kiasuo_ids(session: AsyncSession, kiasuo_ids) -> dict
     return {hw.kiasuo_id: hw for hw in result.scalars().all()}
 
 
-async def get_schedule_for_day(session: AsyncSession, weekday: int):
-    result = await session.execute(select(schedule.Schedule.subject_id).where(schedule.Schedule.weekday == weekday))
-    return result.scalars().all()
-
-
-async def get_homework_marks_for_day(session: AsyncSession, day: date) -> dict[int, dict[str, bool]]:
+async def get_classes(session: AsyncSession) -> list[classes.Class]:
     result = await session.execute(
-        select(homeworks.Homework).options(
-            selectinload(homeworks.Homework.homework_files),
-            selectinload(homeworks.Homework.homework_links),
-        ).where(homeworks.Homework.check_at == day)
+        select(classes.Class).order_by(classes.Class.title)
     )
+    return list(result.scalars().all())
+
+
+async def get_class(session: AsyncSession, class_id: uuid.UUID) -> classes.Class | None:
+    return await session.get(classes.Class, class_id)
+
+
+async def get_class_groups(session: AsyncSession, class_id: uuid.UUID) -> list[study_groups.StudyGroup]:
+    result = await session.execute(
+        select(study_groups.StudyGroup)
+        .where(study_groups.StudyGroup.class_id == class_id)
+        .order_by(study_groups.StudyGroup.title)
+    )
+    return list(result.scalars().all())
+
+
+async def get_accounts(session: AsyncSession) -> list[accounts.Account]:
+    result = await session.execute(
+        select(accounts.Account).order_by(accounts.Account.title)
+    )
+    return list(result.scalars().all())
+
+
+async def get_account_routes(session: AsyncSession, account_id: uuid.UUID) -> dict[int, study_groups.StudyGroup]:
+    """Маршруты аккаунта: предмет -> группа, куда попадают его уроки."""
+    result = await session.execute(
+        select(account_subjects.c.subject_id, study_groups.StudyGroup)
+        .join(study_groups.StudyGroup,
+              study_groups.StudyGroup.id == account_subjects.c.group_id)
+        .where(account_subjects.c.account_id == account_id)
+    )
+    return {subject_id: group for subject_id, group in result}
+
+
+async def save_account_tokens(session: AsyncSession, account_id: uuid.UUID, access_token: str, refresh_token: str) -> None:
+    account = await session.get(accounts.Account, account_id)
+    if account is None:
+        return
+    account.access_token = access_token
+    account.refresh_token = refresh_token
+    await session.commit()
+
+
+async def get_schedule_for_day(session: AsyncSession, weekday: int, group_ids: list[uuid.UUID]):
+    if not group_ids:
+        return []
+    result = await session.execute(
+        select(schedule.Schedule.lesson_number,
+               schedule.Schedule.subject_id)
+        .where(and_(
+            schedule.Schedule.group_id.in_(group_ids),
+            schedule.Schedule.weekday == weekday,
+        ))
+        .order_by(schedule.Schedule.lesson_number)
+    )
+    # Ученик состоит в нескольких группах: в одном слоте урок только один,
+    # поэтому объединяем расписания по номеру урока.
+    subjects_by_slot: dict[int, int] = {}
+    for lesson_number, subject_id in result:
+        subjects_by_slot.setdefault(lesson_number, subject_id)
+    return list(subjects_by_slot.values())
+
+
+async def get_user_by_tg_id(session: AsyncSession, tg_id: int) -> users.User | None:
+    result = await session.execute(
+        select(users.User).where(users.User.tg_id == tg_id)
+    )
+    return result.scalar_one_or_none()
+
+
+async def get_or_create_user(session: AsyncSession, tg_id: int) -> users.User:
+    user = await get_user_by_tg_id(session, tg_id)
+    if user is not None:
+        return user
+    user = users.User(tg_id=tg_id)
+    session.add(user)
+    await session.commit()
+    return user
+
+
+async def get_user_groups(session: AsyncSession, user_id: uuid.UUID) -> list[study_groups.StudyGroup]:
+    result = await session.execute(
+        select(users.User)
+        .options(selectinload(users.User.groups))
+        .where(users.User.id == user_id)
+    )
+    user = result.scalar_one_or_none()
+    return list(user.groups) if user else []
+
+
+async def set_user_groups(session: AsyncSession, user_id: uuid.UUID, group_ids: list[uuid.UUID]) -> None:
+    """Заменяет набор групп ученика (подписки не накапливаются)."""
+    # Группы грузим заранее: присваивание коллекции в async-сессии
+    # иначе уйдёт в ленивую загрузку и упадёт с MissingGreenlet.
+    result = await session.execute(
+        select(users.User)
+        .options(selectinload(users.User.groups))
+        .where(users.User.id == user_id)
+    )
+    user = result.scalar_one_or_none()
+    if user is None:
+        return
+    if group_ids:
+        groups = await session.execute(
+            select(study_groups.StudyGroup)
+            .where(study_groups.StudyGroup.id.in_(group_ids))
+        )
+        user.groups = list(groups.scalars().all())
+    else:
+        user.groups = []
+    await session.commit()
+
+
+async def set_user_class(session: AsyncSession, user_id: uuid.UUID, class_id: uuid.UUID) -> None:
+    """Меняет класс. Группы принадлежат классу, поэтому при смене сбрасываются."""
+    result = await session.execute(
+        select(users.User)
+        .options(selectinload(users.User.groups))
+        .where(users.User.id == user_id)
+    )
+    user = result.scalar_one_or_none()
+    if user is None or user.class_id == class_id:
+        return
+    user.class_id = class_id
+    user.groups = []
+    await session.commit()
+
+
+async def toggle_user_group(session: AsyncSession, user_id: uuid.UUID, group_id: uuid.UUID) -> None:
+    """Добавляет группу в подписки ученика или убирает её."""
+    result = await session.execute(
+        select(users.User)
+        .options(selectinload(users.User.groups))
+        .where(users.User.id == user_id)
+    )
+    user = result.scalar_one_or_none()
+    if user is None:
+        return
+    group = await session.get(study_groups.StudyGroup, group_id)
+    if group is None or group.class_id != user.class_id:
+        return
+    if group in user.groups:
+        user.groups.remove(group)
+    else:
+        user.groups.append(group)
+    await session.commit()
+
+
+async def get_user_group_ids(session: AsyncSession, user_id: uuid.UUID) -> list[uuid.UUID]:
+    return [group.id for group in await get_user_groups(session, user_id)]
+
+
+async def get_homework_textbook_path(session: AsyncSession, homework_id: int, group_ids: list[uuid.UUID] | None = None) -> str | None:
+    """Учебник для ДЗ — по группе, которой оно задано.
+
+    `group_ids` — группы ученика: если ДЗ задано не его группе, учебник
+    не возвращается. У подгрупп английского свои книги, поэтому путь
+    берётся именно у группы ДЗ, а не у любой группы с тем же предметом.
+    """
+    query = (
+        select(group_textbooks.GroupTextbook.textbook_path)
+        .join(homeworks.Homework,
+              homeworks.Homework.group_id == group_textbooks.GroupTextbook.group_id)
+        .where(and_(
+            homeworks.Homework.id == homework_id,
+            group_textbooks.GroupTextbook.subject_id == homeworks.Homework.subject_id,
+        ))
+    )
+    if group_ids is not None:
+        query = query.where(homeworks.Homework.group_id.in_(group_ids))
+    result = await session.execute(query)
+    return result.scalar_one_or_none()
+
+
+async def get_homework_marks_for_day(session: AsyncSession, day: date, group_ids: list[uuid.UUID] | None = None) -> dict[int, dict[str, bool]]:
+    query = select(homeworks.Homework).options(
+        selectinload(homeworks.Homework.homework_files),
+        selectinload(homeworks.Homework.homework_links),
+    ).where(homeworks.Homework.check_at == day)
+    if group_ids is not None:
+        query = query.where(homeworks.Homework.group_id.in_(group_ids))
+    result = await session.execute(query)
     marks = defaultdict(dict)
     for homework in result.scalars().all():
         if homework.text.strip():
@@ -56,16 +232,17 @@ async def get_homework_marks_for_day(session: AsyncSession, day: date) -> dict[i
     return marks
 
 
-async def get_homework_for_lesson(session: AsyncSession, day: date, subject_id: int) -> tuple[list[homeworks.Homework], list[homework_files.HomeworkFile], list[homework_links.HomeworkLink]]:
-    result = await session.execute(
-        select(homeworks.Homework).options(
-            selectinload(homeworks.Homework.homework_files),
-            selectinload(homeworks.Homework.homework_links),
-        ).where(and_(
-            homeworks.Homework.subject_id == subject_id,
-            homeworks.Homework.check_at == day,
-        ))
-    )
+async def get_homework_for_lesson(session: AsyncSession, day: date, subject_id: int, group_ids: list[uuid.UUID] | None = None) -> tuple[list[homeworks.Homework], list[homework_files.HomeworkFile], list[homework_links.HomeworkLink]]:
+    query = select(homeworks.Homework).options(
+        selectinload(homeworks.Homework.homework_files),
+        selectinload(homeworks.Homework.homework_links),
+    ).where(and_(
+        homeworks.Homework.subject_id == subject_id,
+        homeworks.Homework.check_at == day,
+    ))
+    if group_ids is not None:
+        query = query.where(homeworks.Homework.group_id.in_(group_ids))
+    result = await session.execute(query)
     homeworks_lst = list(result.scalars().all())
     files = [file for homework in homeworks_lst
              for file in homework.homework_files]
@@ -97,12 +274,11 @@ async def get_subject_names(session: AsyncSession) -> dict[int, str]:
     result = await session.execute(
         select(
             subjects.Subject.id,
-            subjects.Subject.name,
             subjects.Subject.name_ru,
         )
     )
-    return {subject_id: name_ru or name
-            for subject_id, name, name_ru in result}
+    return {subject_id: name_ru
+            for subject_id, name_ru in result if name_ru}
 
 
 async def get_subject_ids_by_name(session: AsyncSession) -> dict[str, int]:

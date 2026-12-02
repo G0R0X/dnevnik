@@ -12,12 +12,18 @@ from dotenv import load_dotenv
 # .env лежит в корне проекта, env.py — в alembic/
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
-import db.models.homeworks        # noqa: F401  — эти импорты регистрируют таблицы
+import db.models.associations     # noqa: F401  — эти импорты регистрируют таблицы
+import db.models.homeworks        # noqa: F401
 import db.models.homework_files   # noqa: F401
 import db.models.homework_links   # noqa: F401
 import db.models.homework_tasks   # noqa: F401
 import db.models.schedule         # noqa: F401
 import db.models.subjects         # noqa: F401
+import db.models.study_groups     # noqa: F401
+import db.models.users            # noqa: F401
+import db.models.group_textbooks  # noqa: F401
+import db.models.classes          # noqa: F401
+import db.models.accounts         # noqa: F401
 
 config = context.config
 
