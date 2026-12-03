@@ -48,6 +48,13 @@ async def acquire_worker_lock():
     return connection
 
 
+async def run_sync(diary_id: int | None = None) -> None:
+    try:
+        await sync_weeks(only_diary_id=diary_id)
+    except Exception:
+        logger.exception("синк недель не удался")
+
+
 def build_scheduler() -> AsyncIOScheduler:
     scheduler = AsyncIOScheduler()
     now = datetime.now()
@@ -56,7 +63,7 @@ def build_scheduler() -> AsyncIOScheduler:
         # После перезапуска не ждём целый интервал.
         job_kwargs["next_run_time"] = now
     scheduler.add_job(
-        sync_weeks,
+        run_sync,
         CronTrigger(
             minute=f"*/{SYNC_INTERVAL_MINUTES}",
             hour=f"{WORKING_START_HOUR}-{WORKING_END_HOUR}",
@@ -74,7 +81,7 @@ def build_scheduler() -> AsyncIOScheduler:
     return scheduler
 
 
-async def main(once: bool = False) -> None:
+async def main(once: bool = False, account: int | None = None) -> None:
     setup_logging("worker")
     lock = await acquire_worker_lock()
     if lock is None:
@@ -87,7 +94,7 @@ async def main(once: bool = False) -> None:
     try:
         if once:
             logger.info("разовый синк (--once)")
-            await sync_weeks()
+            await run_sync(account)
             return
 
         scheduler = build_scheduler()
@@ -108,5 +115,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--once", action="store_true",
         help="сделать один синк и выйти (без расписания)")
+    parser.add_argument(
+        "--account", type=int,
+        help="diary_id одного аккаунта; по умолчанию — все")
     args = parser.parse_args()
-    asyncio.run(main(once=args.once))
+    asyncio.run(main(once=args.once, account=args.account))

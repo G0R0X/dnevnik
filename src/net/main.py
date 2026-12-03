@@ -1,5 +1,6 @@
+from collections import defaultdict
 from pathlib import Path
-from db.crud.main import get_account_routes, get_accounts, get_homeworks_by_kiasuo_ids, get_subject_ids_by_name, save_account_tokens, write_homeworks
+from db.crud.main import get_account_routes, get_accounts, get_group, get_group_subject_ids, get_homeworks_by_kiasuo_ids, get_subject_ids_by_name, get_subject_names, save_account_tokens, write_homeworks
 from net.schemas import ScheduleResponse, Lesson, Homework
 from dotenv import load_dotenv
 import asyncio
@@ -79,6 +80,7 @@ async def get_data_for_week(year: int, week: int, token: Token, session: ClientS
             data = await response.json()
             result = ScheduleResponse.model_validate(data)
             return result
+    raise RuntimeError("не удалось получить расписание: токен не обновился")
 
 
 async def get_data_for_day(day: date, token: Token, session, data: ScheduleResponse | None = None, diary_id: int | None = None) -> list[Lesson]:
@@ -97,6 +99,8 @@ async def get_homework_for_week(year, week, token, http_session, subject_ids: di
     downloaded_weeks = {}
     downloaded_days = {}
     unique_homeworks = set()
+    unknown_subjects = set()
+    without_lesson = 0
 
     data = await get_data_for_week(year, week, token, http_session, diary_id)
     downloaded_weeks[(year, week)] = data
@@ -120,9 +124,11 @@ async def get_homework_for_week(year, week, token, http_session, subject_ids: di
                 sub = lesson
                 break
         if sub is None:
+            without_lesson += 1
             continue
         subject_id = subject_ids.get(sub.subject)
         if subject_id is None:
+            unknown_subjects.add(sub.subject)
             continue
         hom = homeworks.Homework(
             kiasuo_id=h.id, subject_id=subject_id, text=h.text,
@@ -139,19 +145,26 @@ async def get_homework_for_week(year, week, token, http_session, subject_ids: di
         for link in h.links:
             lk = homework_links.HomeworkLink(url=link.url, title=link.title)
             hom.homework_links.append(lk)
+    if unknown_subjects:
+        # Предмета нет в subjects.name_ru: синк не знает, в какую группу его класть.
+        logger.warning("неделя %d-W%02d: неизвестные предметы: %s",
+                       year, week, ", ".join(sorted(unknown_subjects)))
+    if without_lesson:
+        # В ответе API есть ДЗ, но в расписании дня нет урока с его id.
+        logger.warning("неделя %d-W%02d: ДЗ без урока пропущено: %d",
+                       year, week, without_lesson)
     return homs
 
 
-async def write_new_data(year: int, week: int, token: Token, http_session: ClientSession, db_session: AsyncSession, account, routes):
+async def write_new_data(year: int, week: int, token: Token, http_session: ClientSession, db_session: AsyncSession, account_title: str, diary_id: int, routes, subject_ids: dict[str, int]):
     """Догружает неделю аккаунта: новые ДЗ добавляет, у старых обновляет даты и текст.
 
     `routes` — маршруты аккаунта (предмет -> группа): ДЗ получает ту группу,
     в которую попал его предмет. Предмет без маршрута пропускается: иначе
     урок исчез бы из бота молча или попал не туда.
     """
-    subject_ids = await get_subject_ids_by_name(db_session)
     data_from_api = await get_homework_for_week(
-        year, week, token, http_session, subject_ids, account.diary_id)
+        year, week, token, http_session, subject_ids, diary_id)
     data_from_api_dict = {d.kiasuo_id: d for d in data_from_api}
     existing = await get_homeworks_by_kiasuo_ids(
         db_session, data_from_api_dict)
@@ -188,7 +201,7 @@ async def write_new_data(year: int, week: int, token: Token, http_session: Clien
         homs.append(homework)
     for subject_id in unrouted:
         logger.warning("аккаунт %s: для предмета %d нет маршрута, ДЗ пропущены",
-                       account.title, subject_id)
+                       account_title, subject_id)
     await write_homeworks(homs, db_session, http_session)
     return homs
 
@@ -256,43 +269,112 @@ def _token_saver(account_id):
     return save
 
 
-async def sync_weeks(weeks: list[tuple[int, int]] | None = None, prepare: bool = True) -> list[homeworks.Homework]:
+_warned_config: set[tuple] = set()
+
+
+def _warn_config_once(key: tuple, message: str, *args) -> None:
+    if key in _warned_config:
+        return
+    _warned_config.add(key)
+    logger.warning(message, *args)
+
+
+async def _check_group_schedules(routes_by_group: dict, subject_names: dict[int, str], check_missing_routes: bool) -> None:
+    """Пишет WARNING о расхождениях маршрутов аккаунтов и расписания групп."""
+    async with SessionLocal() as session:
+        for group_id, routed in routes_by_group.items():
+            group = await get_group(session, group_id)
+            if group is None:
+                continue
+            scheduled = set(await get_group_subject_ids(session, group_id))
+            for subject_id in sorted(routed - scheduled):
+                _warn_config_once(
+                    ("route", group_id, subject_id),
+                    "группа «%s»: предмет «%s» маршрутизирован, но в "
+                    "расписании группы его нет — в боте ДЗ не покажется",
+                    group.title, subject_names.get(subject_id, subject_id))
+            if not check_missing_routes:
+                continue
+            for subject_id in sorted(scheduled - routed):
+                _warn_config_once(
+                    ("schedule", group_id, subject_id),
+                    "группа «%s»: предмет «%s» есть в расписании, но "
+                    "маршрута от аккаунта нет — ДЗ по нему не загрузятся",
+                    group.title, subject_names.get(subject_id, subject_id))
+
+
+async def sync_weeks(weeks: list[tuple[int, int]] | None = None, prepare: bool = True, only_diary_id: int | None = None) -> list[homeworks.Homework]:
     weeks = weeks or last_current_next_weeks()
     names = ", ".join(f"{year}-W{week:02d}" for year, week in weeks)
     logger.info("синк недель: %s", names)
     started = time.monotonic()
 
+    async with SessionLocal() as session:
+        accounts = [
+            (account.id, account.title, account.diary_id,
+             account.access_token, account.refresh_token)
+            for account in await get_accounts(session)
+        ]
+        subject_ids = await get_subject_ids_by_name(session)
+        subject_names = await get_subject_names(session)
+
+    if only_diary_id is not None:
+        accounts = [a for a in accounts if a[2] == only_diary_id]
+        if not accounts:
+            logger.warning("аккаунт с diary_id=%s не найден", only_diary_id)
+    if not accounts:
+        logger.warning("нет аккаунтов — синхронизировать нечего")
+        return []
+
     # Одно ДЗ может прийти из нескольких аккаунтов: готовим его один раз.
     new_homeworks: dict[int, homeworks.Homework] = {}
+    routes_by_group = defaultdict(set)
+    failed = 0
     async with ClientSession() as http_session:
-        async with SessionLocal() as db_session:
-            accounts = await get_accounts(db_session)
-            if not accounts:
-                logger.warning("нет аккаунтов — синхронизировать нечего")
-            for account in accounts:
-                if not account.diary_id:
-                    logger.warning("аккаунт %s: не привязан к дневнику",
-                                   account.title)
-                    continue
-                if not account.access_token or not account.refresh_token:
-                    logger.warning("аккаунт %s: нет токенов", account.title)
-                    continue
-                routes = await get_account_routes(db_session, account.id)
-                if not routes:
-                    logger.warning("аккаунт %s: нет маршрутов предметов",
-                                   account.title)
-                    continue
-                tkn = Token(account.access_token, account.refresh_token,
-                            _token_saver(account.id))
-                for year, week in weeks:
-                    homs = await write_new_data(
-                        year, week, tkn, http_session, db_session,
-                        account, routes)
-                    new_homeworks.update((hw.id, hw) for hw in homs)
+        for account_id, title, diary_id, access_token, refresh_token in accounts:
+            if not diary_id:
+                logger.warning("аккаунт %s: не привязан к дневнику", title)
+                continue
+            if not access_token or not refresh_token:
+                logger.warning("аккаунт %s: нет токенов", title)
+                continue
+            try:
+                async with SessionLocal() as db_session:
+                    routes = await get_account_routes(db_session, account_id)
+                    if not routes:
+                        logger.warning("аккаунт %s: нет маршрутов предметов",
+                                       title)
+                        continue
+                    for subject_id, group in routes.items():
+                        routes_by_group[group.id].add(subject_id)
+                    tkn = Token(access_token, refresh_token,
+                                _token_saver(account_id))
+                    added = 0
+                    for year, week in weeks:
+                        homs = await write_new_data(
+                            year, week, tkn, http_session, db_session,
+                            title, diary_id, routes, subject_ids)
+                        added += len(homs)
+                        new_homeworks.update((hw.id, hw) for hw in homs)
+                    logger.info("аккаунт %s: новых ДЗ %d", title, added)
+            except Exception:
+                failed += 1
+                logger.exception("аккаунт %s: синк не удался", title)
+
+    if routes_by_group:
+        try:
+            await _check_group_schedules(
+                routes_by_group, subject_names,
+                check_missing_routes=only_diary_id is None)
+        except Exception:
+            # Проверка справочников не должна мешать подготовке уже
+            # скачанных ДЗ — это диагностика, а не часть синка.
+            logger.exception("проверка маршрутов и расписания не удалась")
 
     homs = list(new_homeworks.values())
-    logger.info("синк недель %s: новых ДЗ %d, %.1f с",
-                names, len(homs), time.monotonic() - started)
+    logger.info("синк недель %s: аккаунтов %d (ошибок %d), новых ДЗ %d, %.1f с",
+                names, len(accounts), failed, len(homs),
+                time.monotonic() - started)
 
     if prepare:
         for homework in homs:
@@ -320,6 +402,9 @@ if __name__ == "__main__":
     parser.add_argument(
         "--no-prepare", action="store_true",
         help="только загрузить ДЗ, без подготовки задач через ИИ")
+    parser.add_argument(
+        "--account", type=int,
+        help="diary_id одного аккаунта; по умолчанию — все")
     args = parser.parse_args()
     if args.week:
         year = args.year or date.today().isocalendar()[0]
@@ -327,4 +412,5 @@ if __name__ == "__main__":
     else:
         weeks = None
     setup_logging()
-    asyncio.run(sync_weeks(weeks, prepare=not args.no_prepare))
+    asyncio.run(sync_weeks(weeks, prepare=not args.no_prepare,
+                           only_diary_id=args.account))

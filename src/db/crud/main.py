@@ -108,6 +108,16 @@ async def save_account_tokens(session: AsyncSession, account_id: uuid.UUID, acce
     await session.commit()
 
 
+async def get_group_subject_ids(session: AsyncSession, group_id: uuid.UUID) -> list[int]:
+    result = await session.execute(
+        select(schedule.Schedule.subject_id)
+        .where(schedule.Schedule.group_id == group_id)
+        .distinct()
+        .order_by(schedule.Schedule.subject_id)
+    )
+    return list(result.scalars().all())
+
+
 async def get_schedule_for_day(session: AsyncSession, weekday: int, group_ids: list[uuid.UUID]) -> list[int]:
     if not group_ids:
         return []

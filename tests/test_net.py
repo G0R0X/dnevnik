@@ -288,3 +288,113 @@ async def test_big_file(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         await save_file(file, session)
     assert not (tmp_path / "7" / "big.bin").exists()
+
+
+class FakeContext():
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return None
+
+
+async def test_sync_continues_after_account_failure(monkeypatch):
+    from types import SimpleNamespace
+    from net import main as net_main
+
+    accounts = [
+        SimpleNamespace(id="a1", title="Первый", diary_id=1,
+                        access_token="t", refresh_token="r"),
+        SimpleNamespace(id="a2", title="Второй", diary_id=2,
+                        access_token="t", refresh_token="r"),
+    ]
+    group = SimpleNamespace(id="g1", title="Группа")
+    calls = []
+
+    async def fake_accounts(session):
+        return accounts
+
+    async def fake_subject_ids(session):
+        return {"Алгебра": 31}
+
+    async def fake_subject_names(session):
+        return {31: "Алгебра"}
+
+    async def fake_routes(session, account_id):
+        return {31: group}
+
+    async def fake_write(year, week, token, http, db, title, diary_id,
+                         routes, subject_ids):
+        if diary_id == 1:
+            raise RuntimeError("сеть")
+        calls.append(diary_id)
+        return [SimpleNamespace(id=42)]
+
+    async def fake_prepare(homework_id):
+        calls.append(("prepare", homework_id))
+
+    async def fake_check(routes, names, check_missing_routes):
+        return None
+
+    monkeypatch.setattr(net_main, "SessionLocal", FakeContext)
+    monkeypatch.setattr(net_main, "ClientSession", FakeContext)
+    monkeypatch.setattr(net_main, "get_accounts", fake_accounts)
+    monkeypatch.setattr(net_main, "get_subject_ids_by_name", fake_subject_ids)
+    monkeypatch.setattr(net_main, "get_subject_names", fake_subject_names)
+    monkeypatch.setattr(net_main, "get_account_routes", fake_routes)
+    monkeypatch.setattr(net_main, "write_new_data", fake_write)
+    monkeypatch.setattr(net_main, "prepare_homework", fake_prepare)
+    monkeypatch.setattr(net_main, "_check_group_schedules", fake_check)
+
+    result = await net_main.sync_weeks(weeks=[(2026, 49)])
+
+    assert [hw.id for hw in result] == [42]
+    assert calls == [2, ("prepare", 42)]
+
+
+async def test_sync_filters_one_account(monkeypatch):
+    from types import SimpleNamespace
+    from net import main as net_main
+
+    accounts = [
+        SimpleNamespace(id="a1", title="Первый", diary_id=1,
+                        access_token="t", refresh_token="r"),
+        SimpleNamespace(id="a2", title="Второй", diary_id=2,
+                        access_token="t", refresh_token="r"),
+    ]
+    seen = []
+
+    async def fake_accounts(session):
+        return accounts
+
+    async def fake_routes(session, account_id):
+        return {31: SimpleNamespace(id="g1", title="Группа")}
+
+    async def fake_write(year, week, token, http, db, title, diary_id,
+                         routes, subject_ids):
+        seen.append(diary_id)
+        return []
+
+    async def fake_subject_ids(session):
+        return {}
+
+    async def fake_subject_names(session):
+        return {}
+
+    async def fake_check(routes, names, check_missing_routes):
+        assert check_missing_routes is False
+        return None
+
+    monkeypatch.setattr(net_main, "SessionLocal", FakeContext)
+    monkeypatch.setattr(net_main, "ClientSession", FakeContext)
+    monkeypatch.setattr(net_main, "get_accounts", fake_accounts)
+    monkeypatch.setattr(net_main, "get_subject_ids_by_name", fake_subject_ids)
+    monkeypatch.setattr(net_main, "get_subject_names", fake_subject_names)
+    monkeypatch.setattr(net_main, "get_account_routes", fake_routes)
+    monkeypatch.setattr(net_main, "write_new_data", fake_write)
+    monkeypatch.setattr(net_main, "_check_group_schedules", fake_check)
+
+    await net_main.sync_weeks(weeks=[(2026, 49)], prepare=False,
+                              only_diary_id=2)
+
+    assert seen == [2]
