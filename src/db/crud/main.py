@@ -42,7 +42,12 @@ async def get_classes(session: AsyncSession) -> list[classes.Class]:
 
 
 async def get_class(session: AsyncSession, class_id: uuid.UUID) -> classes.Class | None:
-    return await session.get(classes.Class, class_id)
+    result = await session.execute(
+        select(classes.Class)
+        .options(selectinload(classes.Class.common_group))
+        .where(classes.Class.id == class_id)
+    )
+    return result.scalar_one_or_none()
 
 
 async def get_class_groups(session: AsyncSession, class_id: uuid.UUID) -> list[study_groups.StudyGroup]:
@@ -212,15 +217,41 @@ async def toggle_user_group(session: AsyncSession, user_id: uuid.UUID, group_id:
     group = await session.get(study_groups.StudyGroup, group_id)
     if group is None or group.class_id != user.class_id:
         return
+    class_ = await session.get(classes.Class, user.class_id)
+    if class_ is not None and class_.common_group_id == group.id:
+        return
     if group in user.groups:
         user.groups.remove(group)
     else:
+        if group.slot is not None:
+            user.groups = [g for g in user.groups if g.slot != group.slot]
         user.groups.append(group)
     await session.commit()
 
 
+def selection_ready(groups: list[study_groups.StudyGroup], selected_ids: list[uuid.UUID]) -> bool:
+    slots = {group.slot for group in groups if group.slot is not None}
+    chosen = {group.slot for group in groups
+              if group.slot is not None and group.id in selected_ids}
+    return slots <= chosen
+
+
 async def get_user_group_ids(session: AsyncSession, user_id: uuid.UUID) -> list[uuid.UUID]:
     return [group.id for group in await get_user_groups(session, user_id)]
+
+
+async def get_effective_group_ids(session: AsyncSession, user_id: uuid.UUID) -> list[uuid.UUID]:
+    """Выбранные группы ученика плюс общая группа его класса."""
+    user = await session.get(users.User, user_id)
+    if user is None:
+        return []
+    ids = await get_user_group_ids(session, user_id)
+    if user.class_id is not None:
+        class_ = await get_class(session, user.class_id)
+        if (class_ is not None and class_.common_group_id is not None
+                and class_.common_group_id not in ids):
+            ids.append(class_.common_group_id)
+    return ids
 
 
 async def get_group_textbook_path(session: AsyncSession, group_id: uuid.UUID, subject_id: int) -> str | None:

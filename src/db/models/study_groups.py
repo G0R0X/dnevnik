@@ -27,8 +27,12 @@ class StudyGroup(Base):
         UUID(as_uuid=True), ForeignKey("classes.id", ondelete="CASCADE"),
         index=True)
     title: Mapped[str] = mapped_column(Text)
+    # Метка взаимоисключающего выбора: группы с одинаковым slot нельзя
+    # выбрать вместе (Английский 1 и 2). NULL — группа вне выбора.
+    slot: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    class_: Mapped["Class"] = relationship(back_populates="groups")
+    class_: Mapped["Class"] = relationship(
+        back_populates="groups", foreign_keys=[class_id])
     users: Mapped[list["User"]] = relationship(
         back_populates="groups", secondary=user_groups)
     schedules: Mapped[list["Schedule"]] = relationship(

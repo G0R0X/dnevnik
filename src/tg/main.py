@@ -1,7 +1,7 @@
 from db.crud.main import get_solvable_homework_tasks
 from ai.solve import solve_task
 from file_handling.main import BOOKS_DIR, get_attachment_path, get_count_of_pages, get_textbook_pages, pdf_to_printed
-from db.crud.main import get_class, get_class_groups, get_classes, get_homework, get_homework_for_lesson, get_homework_marks_for_day, get_homework_task, get_homework_textbook_path, get_or_create_user, get_schedule_for_day, get_subject_names, get_user_group_ids, get_user_groups, set_user_class, toggle_user_group
+from db.crud.main import get_class, get_class_groups, get_classes, get_effective_group_ids, get_homework, get_homework_for_lesson, get_homework_marks_for_day, get_homework_task, get_homework_textbook_path, get_or_create_user, get_schedule_for_day, get_subject_names, get_user_group_ids, selection_ready, set_user_class, toggle_user_group
 from db.session import SessionLocal
 from db.models.homework_tasks import TaskStatus
 from datetime import date, timedelta
@@ -418,12 +418,6 @@ def generate_InlineKeyboardMarkup_for_week(year: int, week: int):
             callback_data=f"week:{future_year}:{future_week}"
         ),
     ])
-    lst.append([
-        InlineKeyboardButton(
-            text="⚙️ Класс и группы",
-            callback_data="settings"
-        )
-    ])
     return InlineKeyboardMarkup(
         inline_keyboard=lst)
 
@@ -698,19 +692,21 @@ def class_screen(classes_):
     return "Выбери класс:", InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def groups_screen(class_, groups, selected_ids):
+def groups_screen(groups, selected_ids, common_group_id):
+    selected_ids = set(selected_ids)
     rows = []
     for group in groups:
+        if group.id == common_group_id:
+            continue
         mark = "✅ " if group.id in selected_ids else ""
         rows.append([InlineKeyboardButton(
             text=mark + group.title, callback_data=f"grp:{group.id}")])
-    if selected_ids:
+    if selection_ready(groups, list(selected_ids)):
         rows.append([InlineKeyboardButton(
             text="Готово", callback_data="grp_done")])
     rows.append([InlineKeyboardButton(
-        text="Сменить класс", callback_data="settings")])
-    return (f"Класс {class_.title}\nВыбери свои группы:",
-            InlineKeyboardMarkup(inline_keyboard=rows))
+        text="Сменить класс", callback_data="class_list")])
+    return "Выбери свои группы:", InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _groups_screen(session, tg_id: int):
@@ -723,26 +719,44 @@ async def _groups_screen(session, tg_id: int):
         return class_screen(await get_classes(session))
     selected = set(await get_user_group_ids(session, user.id))
     return groups_screen(
-        class_, await get_class_groups(session, user.class_id), selected)
+        await get_class_groups(session, user.class_id), selected,
+        class_.common_group_id)
 
 
 async def _group_ids(session, tg_id: int) -> list[uuid.UUID]:
     user = await get_or_create_user(session, tg_id)
-    return await get_user_group_ids(session, user.id)
+    return await get_effective_group_ids(session, user.id)
+
+
+async def _selection_ready(session, user) -> bool:
+    if user.class_id is None:
+        return False
+    groups = await get_class_groups(session, user.class_id)
+    if not groups:
+        return False
+    selected = await get_user_group_ids(session, user.id)
+    return selection_ready(groups, selected)
 
 
 @dp.message(Command("start"))
 async def start(message: Message):
     async with SessionLocal() as session:
         user = await get_or_create_user(session, message.from_user.id)
-        if user.class_id is None or not await get_user_groups(session, user.id):
-            text, markup = await _groups_screen(
-                session, message.from_user.id)
-        else:
+        if await _selection_ready(session, user):
             year, week, _ = message.date.isocalendar()
             text, markup = week_screen(year, week)
+        else:
+            text, markup = await _groups_screen(
+                session, message.from_user.id)
     sent = await message.answer(to_html(text), reply_markup=markup, parse_mode="HTML")
     _remember(sent)
+
+
+@dp.message(Command("settings"))
+async def settings_command(message: Message):
+    async with SessionLocal() as session:
+        text, markup = await _groups_screen(session, message.from_user.id)
+    await _show_text(message, text, markup)
 
 
 @dp.callback_query(F.data == "settings")
@@ -751,6 +765,14 @@ async def settings(callback: CallbackQuery):
     async with SessionLocal() as session:
         text, markup = await _groups_screen(
             session, callback.from_user.id)
+    await _show_text(callback.message, text, markup)
+
+
+@dp.callback_query(F.data == "class_list")
+async def class_list(callback: CallbackQuery):
+    await callback.answer()
+    async with SessionLocal() as session:
+        text, markup = class_screen(await get_classes(session))
     await _show_text(callback.message, text, markup)
 
 
@@ -779,8 +801,14 @@ async def choose_group(callback: CallbackQuery):
 @dp.callback_query(F.data == "grp_done")
 async def groups_done(callback: CallbackQuery):
     await callback.answer()
-    year, week, _ = date.today().isocalendar()
-    text, markup = week_screen(year, week)
+    async with SessionLocal() as session:
+        user = await get_or_create_user(session, callback.from_user.id)
+        if await _selection_ready(session, user):
+            year, week, _ = date.today().isocalendar()
+            text, markup = week_screen(year, week)
+        else:
+            text, markup = await _groups_screen(
+                session, callback.from_user.id)
     await _show_text(callback.message, text, markup)
 
 
