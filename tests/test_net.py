@@ -336,6 +336,9 @@ async def test_sync_continues_after_account_failure(monkeypatch):
     async def fake_check(routes, names, check_missing_routes):
         return None
 
+    async def fake_group_config(names):
+        return None
+
     monkeypatch.setattr(net_main, "SessionLocal", FakeContext)
     monkeypatch.setattr(net_main, "ClientSession", FakeContext)
     monkeypatch.setattr(net_main, "get_accounts", fake_accounts)
@@ -345,6 +348,7 @@ async def test_sync_continues_after_account_failure(monkeypatch):
     monkeypatch.setattr(net_main, "write_new_data", fake_write)
     monkeypatch.setattr(net_main, "prepare_homework", fake_prepare)
     monkeypatch.setattr(net_main, "_check_group_schedules", fake_check)
+    monkeypatch.setattr(net_main, "_check_group_config", fake_group_config)
 
     result = await net_main.sync_weeks(weeks=[(2026, 49)])
 
@@ -385,6 +389,9 @@ async def test_sync_filters_one_account(monkeypatch):
         assert check_missing_routes is False
         return None
 
+    async def fake_group_config(names):
+        return None
+
     monkeypatch.setattr(net_main, "SessionLocal", FakeContext)
     monkeypatch.setattr(net_main, "ClientSession", FakeContext)
     monkeypatch.setattr(net_main, "get_accounts", fake_accounts)
@@ -393,8 +400,48 @@ async def test_sync_filters_one_account(monkeypatch):
     monkeypatch.setattr(net_main, "get_account_routes", fake_routes)
     monkeypatch.setattr(net_main, "write_new_data", fake_write)
     monkeypatch.setattr(net_main, "_check_group_schedules", fake_check)
+    monkeypatch.setattr(net_main, "_check_group_config", fake_group_config)
 
     await net_main.sync_weeks(weeks=[(2026, 49)], prepare=False,
                               only_diary_id=2)
 
     assert seen == [2]
+
+
+async def test_schedule_slot_collision_warns(monkeypatch, caplog):
+    from types import SimpleNamespace
+    from net import main as net_main
+
+    common = SimpleNamespace(id="common", title="Общая", slot=None)
+    english = SimpleNamespace(id="eng", title="Английский", slot="english")
+    english2 = SimpleNamespace(id="eng2", title="Английский 2", slot="english")
+    slots = {
+        "common": {(2, 3): 32, (2, 4): 33},
+        "eng": {(2, 3): 32},
+        "eng2": {(2, 3): 32, (2, 4): 35},
+    }
+
+    async def fake_slots(session, group_id):
+        return slots[group_id]
+
+    monkeypatch.setattr(net_main, "get_group_schedule_slots", fake_slots)
+    net_main._warned_config.clear()
+    caplog.set_level("WARNING", logger="net.main")
+
+    await net_main._check_schedule_slots(
+        None, SimpleNamespace(title="11 Б"), [common, english, english2])
+
+    keys = {key for key in net_main._warned_config
+            if key[0] == "group-slot"}
+    # Общая группа конфликтует с обеими английскими, а они между собой — нет:
+    # их нельзя выбрать одновременно.
+    assert ("group-slot", "common", "eng", 2, 3) in keys
+    assert ("group-slot", "common", "eng2", 2, 4) in keys
+    assert not any(key[1] == "eng" and key[2] == "eng2" for key in keys)
+    assert any("один слот" in record.getMessage() for record in caplog.records)
+
+    # Повторный прогон не дублирует предупреждения.
+    before = len(net_main._warned_config)
+    await net_main._check_schedule_slots(
+        None, SimpleNamespace(title="11 Б"), [common, english, english2])
+    assert len(net_main._warned_config) == before

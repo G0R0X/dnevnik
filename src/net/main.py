@@ -1,6 +1,6 @@
 from collections import defaultdict
 from pathlib import Path
-from db.crud.main import get_account_routes, get_accounts, get_group, get_group_subject_ids, get_homeworks_by_kiasuo_ids, get_subject_ids_by_name, get_subject_names, save_account_tokens, write_homeworks
+from db.crud.main import get_account_routes, get_accounts, get_classes_with_groups, get_group, get_group_all_subject_ids, get_group_schedule_slots, get_group_subject_ids, get_homeworks_by_kiasuo_ids, get_subject_ids_by_name, get_subject_names, save_account_tokens, write_homeworks
 from net.schemas import ScheduleResponse, Lesson, Homework
 from dotenv import load_dotenv
 import asyncio
@@ -147,8 +147,11 @@ async def get_homework_for_week(year, week, token, http_session, subject_ids: di
             hom.homework_links.append(lk)
     if unknown_subjects:
         # Предмета нет в subjects.name_ru: синк не знает, в какую группу его класть.
-        logger.warning("неделя %d-W%02d: неизвестные предметы: %s",
-                       year, week, ", ".join(sorted(unknown_subjects)))
+        for subject in sorted(unknown_subjects):
+            _warn_config_once(
+                ("unknown-subject", subject),
+                "неделя %d-W%02d: неизвестный предмет: %s",
+                year, week, subject)
     if without_lesson:
         # В ответе API есть ДЗ, но в расписании дня нет урока с его id.
         logger.warning("неделя %d-W%02d: ДЗ без урока пропущено: %d",
@@ -184,7 +187,8 @@ async def write_new_data(year: int, week: int, token: Token, http_session: Clien
         if homework.group_id != group.id:
             # Одно kiasuo_id пришло из двух аккаунтов, а маршруты разошлись.
             # Молча переносить нельзя: тогда ДЗ пропадёт у прежней группы.
-            logger.warning(
+            _warn_config_once(
+                ("hw-group", homework.id),
                 "ДЗ %d: привязано к группе «%s», маршрут ведёт в «%s» — "
                 "группу не меняю", homework.id,
                 group_titles.get(homework.group_id, homework.group_id),
@@ -200,8 +204,10 @@ async def write_new_data(year: int, week: int, token: Token, http_session: Clien
         homework.group_id = group.id
         homs.append(homework)
     for subject_id in unrouted:
-        logger.warning("аккаунт %s: для предмета %d нет маршрута, ДЗ пропущены",
-                       account_title, subject_id)
+        _warn_config_once(
+            ("unrouted", account_title, subject_id),
+            "аккаунт %s: для предмета %d нет маршрута, ДЗ пропущены",
+            account_title, subject_id)
     await write_homeworks(homs, db_session, http_session)
     return homs
 
@@ -303,6 +309,68 @@ async def _check_group_schedules(routes_by_group: dict, subject_names: dict[int,
                     group.title, subject_names.get(subject_id, subject_id))
 
 
+_WEEKDAYS = ("", "понедельник", "вторник", "среда", "четверг",
+             "пятница", "суббота", "воскресенье")
+
+
+async def _check_schedule_slots(session: AsyncSession, class_, groups) -> None:
+    """Один слот расписания не может вести больше одной группы.
+
+    `get_schedule_for_day` оставляет на номер урока один предмет, поэтому
+    урок второй группы с тем же (день, номер) в боте не покажется. Группы
+    одного `slot` взаимоисключающие — для них это норма (Английский 1 и 2),
+    а остальные пары ученик может выбрать одновременно.
+    """
+    slots = {group.id: await get_group_schedule_slots(session, group.id)
+             for group in groups}
+    for index, first in enumerate(groups):
+        for second in groups[index + 1:]:
+            if first.slot is not None and first.slot == second.slot:
+                continue
+            overlap = set(slots[first.id]) & set(slots[second.id])
+            for weekday, lesson_number in sorted(overlap):
+                day_name = (_WEEKDAYS[weekday] if 0 < weekday < len(_WEEKDAYS)
+                            else str(weekday))
+                _warn_config_once(
+                    ("group-slot", first.id, second.id, weekday, lesson_number),
+                    "класс «%s»: у «%s» и «%s» урок в один слот (%s, %d-й) — "
+                    "в дне покажется только один",
+                    class_.title, first.title, second.title, day_name,
+                    lesson_number)
+
+
+async def _check_group_config(subject_names: dict[int, str]) -> None:
+    """Проверяет общую группу: принадлежит классу и не дублирует предметы."""
+    async with SessionLocal() as session:
+        for class_ in await get_classes_with_groups(session):
+            groups = list(class_.groups)
+            await _check_schedule_slots(session, class_, groups)
+            if class_.common_group_id is None:
+                continue
+            group_ids = {group.id for group in groups}
+            if class_.common_group_id not in group_ids:
+                _warn_config_once(
+                    ("common-missing", class_.id),
+                    "класс «%s»: общая группа не принадлежит этому классу",
+                    class_.title)
+                continue
+            common_subjects = await get_group_all_subject_ids(
+                session, class_.common_group_id)
+            for group in groups:
+                if group.id == class_.common_group_id:
+                    continue
+                overlap = common_subjects & await get_group_all_subject_ids(
+                    session, group.id)
+                for subject_id in sorted(overlap):
+                    _warn_config_once(
+                        ("common-overlap", class_.id, group.id, subject_id),
+                        "класс «%s»: предмет «%s» есть и в общей группе, "
+                        "и в «%s» — урок удвоится",
+                        class_.title,
+                        subject_names.get(subject_id, subject_id),
+                        group.title)
+
+
 async def sync_weeks(weeks: list[tuple[int, int]] | None = None, prepare: bool = True, only_diary_id: int | None = None) -> list[homeworks.Homework]:
     weeks = weeks or last_current_next_weeks()
     names = ", ".join(f"{year}-W{week:02d}" for year, week in weeks)
@@ -317,6 +385,8 @@ async def sync_weeks(weeks: list[tuple[int, int]] | None = None, prepare: bool =
         ]
         subject_ids = await get_subject_ids_by_name(session)
         subject_names = await get_subject_names(session)
+
+    await _check_group_config(subject_names)
 
     if only_diary_id is not None:
         accounts = [a for a in accounts if a[2] == only_diary_id]

@@ -1,7 +1,7 @@
 import uuid
 
 from db.session import Base
-from sqlalchemy import ForeignKey, Text, UniqueConstraint
+from sqlalchemy import Boolean, ForeignKey, Text, UniqueConstraint, false
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from typing import TYPE_CHECKING
@@ -30,6 +30,8 @@ class StudyGroup(Base):
     # Метка взаимоисключающего выбора: группы с одинаковым slot нельзя
     # выбрать вместе (Английский 1 и 2). NULL — группа вне выбора.
     slot: Mapped[str | None] = mapped_column(Text, nullable=True)
+    selectable: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false())
 
     class_: Mapped["Class"] = relationship(
         back_populates="groups", foreign_keys=[class_id])

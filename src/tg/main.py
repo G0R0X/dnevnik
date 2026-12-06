@@ -1,7 +1,7 @@
 from db.crud.main import get_solvable_homework_tasks
 from ai.solve import solve_task
 from file_handling.main import BOOKS_DIR, get_attachment_path, get_count_of_pages, get_textbook_pages, pdf_to_printed
-from db.crud.main import get_class, get_class_groups, get_classes, get_effective_group_ids, get_homework, get_homework_for_lesson, get_homework_marks_for_day, get_homework_task, get_homework_textbook_path, get_or_create_user, get_schedule_for_day, get_subject_names, get_user_group_ids, selection_ready, set_user_class, toggle_user_group
+from db.crud.main import get_class, get_class_groups, get_classes, get_effective_group_ids, get_homework, get_homework_file_for_groups, get_homework_for_lesson, get_homework_marks_for_day, get_homework_task_for_groups, get_homework_textbook_path, get_or_create_user, get_schedule_for_day, get_subject_names, get_user_group_ids, selection_ready, set_user_class, toggle_user_group
 from db.session import SessionLocal
 from db.models.homework_tasks import TaskStatus
 from datetime import date, timedelta
@@ -14,7 +14,7 @@ import socket
 import uuid
 from aiohttp import ClientTimeout
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import Update, ErrorEvent, Message, InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery, FSInputFile, BufferedInputFile, InputMediaPhoto
+from aiogram.types import Update, ErrorEvent, Message, InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery, FSInputFile, BufferedInputFile, InputMediaPhoto, BotCommand
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import Command
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -624,6 +624,16 @@ async def _show_text(message: Message, text: str, markup=None,
     """
     if not rendered:
         text = to_html(text)
+    if message.from_user is not None and not message.from_user.is_bot:
+        # Команда /settings приходит обычным сообщением ученика: его нельзя
+        # редактировать, а после перезапуска бота _last_message_id пуст и
+        # _is_last() принял бы чужое сообщение за экран. Отвечаем новым.
+        sent = await _tg_request(
+            lambda: message.answer(text, reply_markup=markup,
+                                   parse_mode="HTML"),
+            "экран")
+        _remember(sent)
+        return sent
     if _is_last(message) and not (message.photo or message.document or message.video):
         try:
             await _tg_request(
@@ -697,6 +707,11 @@ def groups_screen(groups, selected_ids, common_group_id):
     rows = []
     for group in groups:
         if group.id == common_group_id:
+            continue
+        if not group.selectable:
+            rows.append([InlineKeyboardButton(
+                text="❌ " + group.title,
+                callback_data=f"grp_locked:{group.id}")])
             continue
         mark = "✅ " if group.id in selected_ids else ""
         rows.append([InlineKeyboardButton(
@@ -793,9 +808,19 @@ async def choose_group(callback: CallbackQuery):
     group_id = uuid.UUID(callback.data.split(":", 1)[1])
     async with SessionLocal() as session:
         user = await get_or_create_user(session, callback.from_user.id)
-        await toggle_user_group(session, user.id, group_id)
+        changed = await toggle_user_group(session, user.id, group_id)
         text, markup = await _groups_screen(session, callback.from_user.id)
+    if not changed:
+        # Старая кнопка группы, которую успели закрыть.
+        await callback.message.answer("Эту группу сейчас выбрать нельзя.")
+        return
     await _show_text(callback.message, text, markup)
+
+
+@dp.callback_query(F.data.startswith("grp_locked:"))
+async def choose_locked_group(callback: CallbackQuery):
+    await callback.answer(
+        "Группу ещё не настроили — выбрать пока нельзя.", show_alert=True)
 
 
 @dp.callback_query(F.data == "grp_done")
@@ -851,7 +876,12 @@ async def day(callback: CallbackQuery):
 async def read_file(callback: CallbackQuery):
     await callback.answer()
     _, file_id = callback.data.split(":")
-    file_path = get_attachment_path(int(file_id))
+    async with SessionLocal() as session:
+        group_ids = await _group_ids(session, callback.from_user.id)
+        homework_file = await get_homework_file_for_groups(
+            session, int(file_id), group_ids)
+    file_path = (get_attachment_path(int(file_id))
+                 if homework_file is not None else None)
     if file_path is None:
         sent = await callback.message.answer("Файл не найден.")
     else:
@@ -905,7 +935,7 @@ async def show_task(callback: CallbackQuery):
 
     async with SessionLocal() as session:
         group_ids = await _group_ids(session, callback.from_user.id)
-        task = await get_homework_task(session, task_id)
+        task = await get_homework_task_for_groups(session, task_id, group_ids)
         if task is None:
             # Раньше это было всплывающим окном, но нажатие уже подтверждено
             # на входе в обработчик — второе окно Telegram отклонит.
@@ -945,6 +975,10 @@ async def show_page(callback: CallbackQuery):
 
     async with SessionLocal() as session:
         group_ids = await _group_ids(session, callback.from_user.id)
+        task = await get_homework_task_for_groups(session, task_id, group_ids)
+    if task is None:
+        await callback.message.answer("Задание не найдено.")
+        return
     pdf_path, textbook_path, task_pages, total, task_status = await _task_book(
         task_id, group_ids)
     if not task_pages or not total:
@@ -969,10 +1003,10 @@ async def show_page(callback: CallbackQuery):
     await _show_photo(callback.message, image, f"page_{page}.jpg", caption, keyboard)
 
 
-async def _task_book(task_id: int, group_ids: list[uuid.UUID] | None = None) -> tuple[str | None, str | None, list[int], int, TaskStatus | None]:
+async def _task_book(task_id: int, group_ids: list[uuid.UUID]) -> tuple[str | None, str | None, list[int], int, TaskStatus | None]:
     """Путь к PDF, путь учебника (для печатных номеров), страницы задания, всего страниц, статус."""
     async with SessionLocal() as session:
-        task = await get_homework_task(session, task_id)
+        task = await get_homework_task_for_groups(session, task_id, group_ids)
         if task is None or not task.textbook_pages:
             return None, None, [], 0, None
         homework = await get_homework(session, task.homework_id)
@@ -998,11 +1032,14 @@ async def show_answer(callback: CallbackQuery):
     homework_id = int(homework_id)
     task_id = int(task_id)
 
-    # закрываем «часики» сразу: решение может занять минуту
     await callback.answer()
     async with SessionLocal() as session:
-        task = await get_homework_task(session, task_id)
-    is_retell = task is not None and task.status == TaskStatus.RETELL
+        group_ids = await _group_ids(session, callback.from_user.id)
+        task = await get_homework_task_for_groups(session, task_id, group_ids)
+    if task is None:
+        await callback.message.answer("Задание не найдено.")
+        return
+    is_retell = task.status == TaskStatus.RETELL
     progress = "Готовлю пересказ…" if is_retell else "Решаю задание…"
 
     # Если ниже экрана уже лежит файл вложения, экран переносится вниз:
@@ -1056,6 +1093,15 @@ async def main():
     # Названия предметов кэшируем один раз: экраны рисуются из памяти,
     # без запроса в БД на каждое нажатие.
     await load_subject_names()
+    try:
+        await _tg_request(
+            lambda: bot.set_my_commands([
+                BotCommand(command="start", description="Открыть дневник"),
+                BotCommand(command="settings", description="Изменить класс"),
+            ]),
+            "меню команд")
+    except TelegramNetworkError as error:
+        logger.warning("меню команд не обновлено: %s", error)
     logger.info("бот запущен")
     # Ссылку на задачу держим: иначе сборщик мусора может её забрать.
     keepalive = asyncio.create_task(bot.session.keep_alive(bot))
