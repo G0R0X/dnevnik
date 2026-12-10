@@ -409,7 +409,8 @@ async def _resolve_task(item: dict, textbook_path: str | None, has_files: bool =
             targets=None,
         )
 
-    if status in ("ready", "needs_materials") and targets and textbook_path:
+    if (status in ("ready", "needs_materials", "needs_clarification")
+            and targets and textbook_path):
         # Индекс знает, где номера напечатаны, — он точнее страниц из текста
         # ДЗ (там могут быть страницы словаря или приложения).
         found, missing = find_pages_by_targets(
@@ -432,7 +433,7 @@ async def _resolve_task(item: dict, textbook_path: str | None, has_files: bool =
             targets=targets or None,
         )
 
-    if status in ("not_solvable", "needs_clarification"):
+    if status == "not_solvable":
         return HomeworkTask(
             instruction=instruction,
             status=TaskStatus.NOT_SOLVABLE,
@@ -441,8 +442,10 @@ async def _resolve_task(item: dict, textbook_path: str | None, has_files: bool =
             targets=targets or None,
         )
 
-    # needs_materials — пробуем обеспечить учебником или приложенным файлом
-    if status == "needs_materials":
+    # needs_materials и needs_clarification доводим тем же путём: страница
+    # из текста ДЗ, параграф учебника или приложенный файл. «Стр.126.» —
+    # это не «непонятно что делать», а задание по конкретной странице.
+    if status in ("needs_materials", "needs_clarification"):
         if pages:
             return HomeworkTask(
                 instruction=instruction,

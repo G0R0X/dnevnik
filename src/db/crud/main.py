@@ -27,9 +27,15 @@ async def get_homeworks_by_kiasuo_ids(session: AsyncSession, kiasuo_ids) -> dict
     ids = list(kiasuo_ids)
     if not ids:
         return {}
+    # Вложения и ссылки нужны синку: он сверяет их с ответом API, а вне
+    # сессии ленивая загрузка упала бы.
     result = await session.execute(
-        select(homeworks.Homework).where(
-            homeworks.Homework.kiasuo_id.in_(ids))
+        select(homeworks.Homework)
+        .options(
+            selectinload(homeworks.Homework.homework_files),
+            selectinload(homeworks.Homework.homework_links),
+        )
+        .where(homeworks.Homework.kiasuo_id.in_(ids))
     )
     return {hw.kiasuo_id: hw for hw in result.scalars().all()}
 

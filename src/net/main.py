@@ -9,6 +9,7 @@ from db.session import SessionLocal
 from db.models import homeworks, homework_files, homework_links, schedule, subjects, homework_tasks
 import logging
 import os
+import shutil
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import date, timedelta
 from ai.prepare import prepare_homework
@@ -101,6 +102,7 @@ async def get_homework_for_week(year, week, token, http_session, subject_ids: di
     unique_homeworks = set()
     unknown_subjects = set()
     without_lesson = 0
+    duplicates = 0
 
     data = await get_data_for_week(year, week, token, http_session, diary_id)
     downloaded_weeks[(year, week)] = data
@@ -136,6 +138,7 @@ async def get_homework_for_week(year, week, token, http_session, subject_ids: di
         uniq = (hom.subject_id, hom.lesson_date, hom.check_at, hom.text.lower(), tuple(
             sorted(f.title for f in h.files)), tuple(sorted(l.url for l in h.links)))
         if uniq in unique_homeworks:
+            duplicates += 1
             continue
         unique_homeworks.add(uniq)
         homs.append(hom)
@@ -156,11 +159,86 @@ async def get_homework_for_week(year, week, token, http_session, subject_ids: di
         # В ответе API есть ДЗ, но в расписании дня нет урока с его id.
         logger.warning("неделя %d-W%02d: ДЗ без урока пропущено: %d",
                        year, week, without_lesson)
+    if duplicates:
+        # В дневнике бывает две записи с одинаковым содержимым; в БД
+        # остаётся одна, иначе в боте были бы две одинаковые кнопки.
+        logger.info("неделя %d-W%02d: одинаковых ДЗ свернуто: %d",
+                    year, week, duplicates)
     return homs
 
 
+def _sync_links(homework: homeworks.Homework, api_homework: Homework) -> None:
+    """Приводит ссылки ДЗ к ответу API, не трогая совпавшие строки без нужды."""
+    api_by_url = {link.url: link for link in api_homework.links}
+    for link in list(homework.homework_links):
+        api_link = api_by_url.pop(link.url, None)
+        if api_link is None:
+            homework.homework_links.remove(link)
+        else:
+            link.title = api_link.title
+    for api_link in api_by_url.values():
+        homework.homework_links.append(
+            homework_links.HomeworkLink(
+                url=api_link.url, title=api_link.title))
+
+
+def _remove_file_folder(file: homework_files.HomeworkFile) -> None:
+    shutil.rmtree(HOMEWORK_DIR / str(file.id), ignore_errors=True)
+
+
+def _rename_saved_file(file: homework_files.HomeworkFile,
+                       new_title: str) -> None:
+    """Переименовывает уже скачанный файл, если в дневнике сменили название."""
+    folder = HOMEWORK_DIR / str(file.id)
+    old_path = folder / sanitize_filename(file.title)
+    new_path = folder / sanitize_filename(new_title)
+    if old_path == new_path or not old_path.exists():
+        return
+    if new_path.exists():
+        new_path.unlink()
+    old_path.rename(new_path)
+
+
+def _sync_files(homework: homeworks.Homework,
+                api_homework: Homework) -> list[homework_files.HomeworkFile]:
+    """Обновляет вложения ДЗ и возвращает новые: их надо скачать после flush."""
+    api_by_url = {file.url: file for file in api_homework.files}
+    added: list[homework_files.HomeworkFile] = []
+    for file in list(homework.homework_files):
+        api_file = api_by_url.pop(file.url, None)
+        if api_file is None:
+            homework.homework_files.remove(file)
+            _remove_file_folder(file)
+            continue
+        if api_file.title != file.title:
+            _rename_saved_file(file, api_file.title)
+            file.title = api_file.title
+    for api_file in api_by_url.values():
+        file = homework_files.HomeworkFile(
+            url=api_file.url, title=api_file.title)
+        homework.homework_files.append(file)
+        added.append(file)
+    return added
+
+
+async def sync_homework_materials(homework: homeworks.Homework,
+                                  api_homework: Homework,
+                                  session: AsyncSession,
+                                  http_session: ClientSession) -> None:
+    """Приводит вложения и ссылки ДЗ к ответу API.
+    """
+    _sync_links(homework, api_homework)
+    added = _sync_files(homework, api_homework)
+    if not added:
+        return
+    # save_file ждёт id: он задаёт папку файла на диске.
+    await session.flush()
+    for file in added:
+        await save_file(file, http_session)
+
+
 async def write_new_data(year: int, week: int, token: Token, http_session: ClientSession, db_session: AsyncSession, account_title: str, diary_id: int, routes, subject_ids: dict[str, int]):
-    """Догружает неделю аккаунта: новые ДЗ добавляет, у старых обновляет даты и текст.
+    """Догружает неделю аккаунта: новые ДЗ добавляет, у старых обновляет даты, текст и материалы.
 
     `routes` — маршруты аккаунта (предмет -> группа): ДЗ получает ту группу,
     в которую попал его предмет. Предмет без маршрута пропускается: иначе
@@ -180,6 +258,8 @@ async def write_new_data(year: int, week: int, token: Token, http_session: Clien
         homework.lesson_date = api_homework.lesson_date
         homework.check_at = api_homework.check_at
         homework.text = api_homework.text
+        await sync_homework_materials(
+            homework, api_homework, db_session, http_session)
         group = routes.get(homework.subject_id)
         if group is None:
             unrouted.add(homework.subject_id)
@@ -260,10 +340,22 @@ async def save_file(file: homework_files.HomeworkFile, session: ClientSession):
     logger.info("вложение %s сохранено: %d КБ", file.title, total_size // 1024)
 
 
+def _sync_weeks_back() -> int:
+    """Сколько прошлых недель синкать: дневник выставляет ДЗ задним числом."""
+    raw = os.getenv("SYNC_WEEKS_BACK", "4")
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning("SYNC_WEEKS_BACK=%s — не число, синкаю 4 недели назад",
+                       raw)
+        return 4
+
+
 def last_current_next_weeks(today: date | None = None) -> list[tuple[int, int]]:
+    """Прошлые `SYNC_WEEKS_BACK` недель, текущая и следующая."""
     today = today or date.today()
     return [year_and_week(today + timedelta(weeks=offset))
-            for offset in (-1, 0, 1)]
+            for offset in range(-_sync_weeks_back(), 2)]
 
 
 def _token_saver(account_id):
@@ -465,7 +557,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Загрузка ДЗ из дневника")
     parser.add_argument(
         "--week", type=int, action="append",
-        help="номер недели; можно повторять. По умолчанию — прошлая, текущая и следующая")
+        help="номер недели; можно повторять. По умолчанию — "
+             "SYNC_WEEKS_BACK прошлых недель, текущая и следующая")
     parser.add_argument(
         "--year", type=int,
         help="ISO-год для --week (по умолчанию текущий)")

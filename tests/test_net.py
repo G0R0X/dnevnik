@@ -178,15 +178,17 @@ async def test_get_db_object_from_data_without_lesson():
     assert ans == []
 
 
-async def test_skips_duplicate_homework():
+async def test_skips_duplicate_homework(caplog):
     data = make_payload([make_lesson(event_id=1, created_homework_id=555, lesson_number=1), make_lesson(
         event_id=2,  created_homework_id=556, lesson_number=2)], [make_homework(id=555),  make_homework(id=556)])
     weeks = make_payload_for_weeks(data=[data])
     session = FakeHttpSession(data=weeks)
     token = FakeToken()
-    ans = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
+    with caplog.at_level("INFO", logger="net.main"):
+        ans = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
     assert len(ans) == 1
     assert ans[0].kiasuo_id == 555
+    assert "одинаковых ДЗ свернуто: 1" in caplog.text
 
 
 async def test_get_db_object_from_data_with_links_and_files():
@@ -245,12 +247,22 @@ async def test_downolads_week_once():
 
 def test_default_weeks():
     assert last_current_next_weeks(date(2026, 12, 31)) == [
-        (2026, 52), (2026, 53), (2027, 1)]
+        (2026, 49), (2026, 50), (2026, 51), (2026, 52), (2026, 53),
+        (2027, 1)]
+    assert last_current_next_weeks(date(2027, 3, 10)) == [
+        (2027, 6), (2027, 7), (2027, 8), (2027, 9), (2027, 10), (2027, 11)]
+    weeks = last_current_next_weeks()
+    assert len(weeks) == 6
+    assert year_and_week(date.today()) in weeks
+
+
+def test_weeks_back_from_env(monkeypatch):
+    monkeypatch.setenv("SYNC_WEEKS_BACK", "1")
     assert last_current_next_weeks(date(2027, 3, 10)) == [
         (2027, 9), (2027, 10), (2027, 11)]
-    weeks = last_current_next_weeks()
-    assert len(weeks) == 3
-    assert year_and_week(date.today()) in weeks
+
+    monkeypatch.setenv("SYNC_WEEKS_BACK", "abc")
+    assert len(last_current_next_weeks(date(2027, 3, 10))) == 6
 
 
 async def test_save_file(tmp_path, monkeypatch):
