@@ -1,7 +1,7 @@
 from collections import defaultdict
 from pathlib import Path
 from db.crud.main import get_account_routes, get_accounts, get_classes_with_groups, get_group, get_group_all_subject_ids, get_group_schedule_slots, get_group_subject_ids, get_homeworks_by_kiasuo_ids, get_subject_ids_by_name, get_subject_names, save_account_tokens, write_homeworks
-from net.schemas import ScheduleResponse, Lesson, Homework
+from net.schemas import ScheduleResponse, Lesson
 from dotenv import load_dotenv
 import asyncio
 from aiohttp import ClientSession
@@ -167,9 +167,10 @@ async def get_homework_for_week(year, week, token, http_session, subject_ids: di
     return homs
 
 
-def _sync_links(homework: homeworks.Homework, api_homework: Homework) -> None:
+def _sync_links(homework: homeworks.Homework,
+                parsed: homeworks.Homework) -> None:
     """Приводит ссылки ДЗ к ответу API, не трогая совпавшие строки без нужды."""
-    api_by_url = {link.url: link for link in api_homework.links}
+    api_by_url = {link.url: link for link in parsed.homework_links}
     for link in list(homework.homework_links):
         api_link = api_by_url.pop(link.url, None)
         if api_link is None:
@@ -200,9 +201,9 @@ def _rename_saved_file(file: homework_files.HomeworkFile,
 
 
 def _sync_files(homework: homeworks.Homework,
-                api_homework: Homework) -> list[homework_files.HomeworkFile]:
+                parsed: homeworks.Homework) -> list[homework_files.HomeworkFile]:
     """Обновляет вложения ДЗ и возвращает новые: их надо скачать после flush."""
-    api_by_url = {file.url: file for file in api_homework.files}
+    api_by_url = {file.url: file for file in parsed.homework_files}
     added: list[homework_files.HomeworkFile] = []
     for file in list(homework.homework_files):
         api_file = api_by_url.pop(file.url, None)
@@ -222,13 +223,13 @@ def _sync_files(homework: homeworks.Homework,
 
 
 async def sync_homework_materials(homework: homeworks.Homework,
-                                  api_homework: Homework,
+                                  parsed: homeworks.Homework,
                                   session: AsyncSession,
                                   http_session: ClientSession) -> None:
     """Приводит вложения и ссылки ДЗ к ответу API.
     """
-    _sync_links(homework, api_homework)
-    added = _sync_files(homework, api_homework)
+    _sync_links(homework, parsed)
+    added = _sync_files(homework, parsed)
     if not added:
         return
     # save_file ждёт id: он задаёт папку файла на диске.
@@ -252,14 +253,14 @@ async def write_new_data(year: int, week: int, token: Token, http_session: Clien
     unrouted: set[int] = set()
     group_titles = {group.id: group.title for group in routes.values()}
     for kiasuo_id, homework in existing.items():
-        api_homework = data_from_api_dict[kiasuo_id]
+        parsed = data_from_api_dict[kiasuo_id]
         # Даты в дневнике правят задним числом, поэтому перезаписываем
         # их при каждой синхронизации недели.
-        homework.lesson_date = api_homework.lesson_date
-        homework.check_at = api_homework.check_at
-        homework.text = api_homework.text
+        homework.lesson_date = parsed.lesson_date
+        homework.check_at = parsed.check_at
+        homework.text = parsed.text
         await sync_homework_materials(
-            homework, api_homework, db_session, http_session)
+            homework, parsed, db_session, http_session)
         group = routes.get(homework.subject_id)
         if group is None:
             unrouted.add(homework.subject_id)

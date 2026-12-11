@@ -10,7 +10,6 @@ from db.crud.main import get_homeworks_by_kiasuo_ids
 from db.models import classes, homework_files, homework_links, homeworks, study_groups, subjects
 from db.session import engine
 from net.main import sync_homework_materials
-from net.schemas import Homework as ApiHomework, HomeworkLink as ApiLink
 
 pytestmark = pytest.mark.integration
 
@@ -74,11 +73,18 @@ async def make_homework(session):
     return homework
 
 
-def make_api(links, files):
-    return ApiHomework(
-        id=1, lesson_date=date.today(), check_at=date.today(), text="task",
-        links=[ApiLink(url=url, title=title) for url, title in links],
-        files=[ApiLink(url=url, title=title) for url, title in files])
+def make_parsed(links, files):
+    """`get_homework_for_week` отдаёт ORM-модель с уже собранными материалами."""
+    parsed = homeworks.Homework(
+        kiasuo_id=1, subject_id=1, text="task", check_at=date.today(),
+        lesson_date=date.today())
+    for url, title in links:
+        parsed.homework_links.append(
+            homework_links.HomeworkLink(url=url, title=title))
+    for url, title in files:
+        parsed.homework_files.append(
+            homework_files.HomeworkFile(url=url, title=title))
+    return parsed
 
 
 async def reload_homework(session, homework):
@@ -102,7 +108,7 @@ async def test_materials_added_updated_and_removed(session, tmp_path, monkeypatc
     keep_folder.mkdir()
     (keep_folder / "a.txt").write_bytes(b"old")
 
-    api = make_api(
+    api = make_parsed(
         links=[("/l/a", "A new"), ("/l/b", "B")],
         files=[("/f/a", "a-new.txt"), ("/f/b", "b.txt")])
     await sync_homework_materials(homework, api, session, FakeHttpSession())
@@ -118,7 +124,7 @@ async def test_materials_added_updated_and_removed(session, tmp_path, monkeypatc
     new_folder = tmp_path / str(files["/f/b"].id)
     assert (new_folder / "b.txt").read_bytes() == b"content"
 
-    api = make_api(links=[("/l/b", "B")], files=[("/f/b", "b.txt")])
+    api = make_parsed(links=[("/l/b", "B")], files=[("/f/b", "b.txt")])
     await sync_homework_materials(homework, api, session, FakeHttpSession())
     await session.commit()
 
@@ -131,7 +137,7 @@ async def test_materials_added_updated_and_removed(session, tmp_path, monkeypatc
 async def test_unchanged_materials_keep_ids(session, tmp_path, monkeypatch):
     monkeypatch.setattr("net.main.HOMEWORK_DIR", tmp_path)
     homework = await reload_homework(session, await make_homework(session))
-    api = make_api(links=[("/l/a", "A")], files=[("/f/a", "a.txt")])
+    api = make_parsed(links=[("/l/a", "A")], files=[("/f/a", "a.txt")])
     await sync_homework_materials(homework, api, session, FakeHttpSession())
     await session.commit()
 
