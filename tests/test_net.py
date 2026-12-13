@@ -150,7 +150,7 @@ async def test_get_db_object_from_data():
     weeks = make_payload_for_weeks(data=[data])
     session = FakeHttpSession(data=weeks)
     token = FakeToken()
-    ans = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
+    ans, _ = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
     assert len(ans) == 1
     assert ans[0].kiasuo_id == 555
     assert ans[0].subject_id == 15
@@ -164,7 +164,7 @@ async def test_get_db_object_from_data_with_unknown_subject():
     weeks = make_payload_for_weeks(data=[data])
     session = FakeHttpSession(data=weeks)
     token = FakeToken()
-    ans = await get_homework_for_week(2026, 46, token, session, {"Химия": 55})
+    ans, _ = await get_homework_for_week(2026, 46, token, session, {"Химия": 55})
     assert ans == []
 
 
@@ -174,7 +174,7 @@ async def test_get_db_object_from_data_without_lesson():
     weeks = make_payload_for_weeks(data=[data])
     session = FakeHttpSession(data=weeks)
     token = FakeToken()
-    ans = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
+    ans, _ = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
     assert ans == []
 
 
@@ -185,10 +185,11 @@ async def test_skips_duplicate_homework(caplog):
     session = FakeHttpSession(data=weeks)
     token = FakeToken()
     with caplog.at_level("INFO", logger="net.main"):
-        ans = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
+        ans, duplicates = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
     assert len(ans) == 1
     assert ans[0].kiasuo_id == 555
-    assert "одинаковых ДЗ свернуто: 1" in caplog.text
+    assert duplicates == 1
+    assert "одинаковых ДЗ свернуто" not in caplog.text
 
 
 async def test_get_db_object_from_data_with_links_and_files():
@@ -197,7 +198,7 @@ async def test_get_db_object_from_data_with_links_and_files():
     weeks = make_payload_for_weeks(data=[data])
     session = FakeHttpSession(data=weeks)
     token = FakeToken()
-    ans = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
+    ans, _ = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
     files = ans[0].homework_files
     links = ans[0].homework_links
     assert len(files) == 1
@@ -214,7 +215,7 @@ async def test_loads_another_week():
     weeks = make_payload_for_weeks([46, 47], data=[data1]+[data2])
     session = FakeHttpSession(data=weeks)
     token = FakeToken()
-    ans = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
+    ans, _ = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
     by_id = {h.kiasuo_id: h for h in ans}
     assert sorted(by_id) == [666, 1111]
     assert by_id[666].lesson_date == date(2026, 11, 17)
@@ -225,7 +226,7 @@ async def test_refresh():
     weeks = make_payload_for_weeks(data=[data])
     token = FakeToken(token="old_token")
     session = FakeHttpSession(data=weeks, token=token)
-    ans = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
+    ans, _ = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
     assert len(ans) == 1
     assert ans[0].kiasuo_id == 555
     assert token.access_token == "new_token"
@@ -239,7 +240,7 @@ async def test_downolads_week_once():
     weeks = make_payload_for_weeks([46, 47], data=[data1]+[data2])
     session = FakeHttpSession(data=weeks)
     token = FakeToken()
-    ans = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
+    ans, _ = await get_homework_for_week(2026, 46, token, session, {"Алгебра": 15})
     assert len(ans) == 2
     assert session.history.count(47) == 1
     assert session.history.count(46) == 1
@@ -340,7 +341,7 @@ async def test_sync_continues_after_account_failure(monkeypatch):
         if diary_id == 1:
             raise RuntimeError("сеть")
         calls.append(diary_id)
-        return [SimpleNamespace(id=42)]
+        return [SimpleNamespace(id=42)], 3
 
     async def fake_prepare(homework_id):
         calls.append(("prepare", homework_id))
@@ -389,7 +390,7 @@ async def test_sync_filters_one_account(monkeypatch):
     async def fake_write(year, week, token, http, db, title, diary_id,
                          routes, subject_ids):
         seen.append(diary_id)
-        return []
+        return [], 0
 
     async def fake_subject_ids(session):
         return {}

@@ -212,7 +212,10 @@ def test_image_is_returned_as_bytes(tmp_path):
 def test_doc_is_not_supported(tmp_path):
     path = tmp_path / "old.doc"
     path.write_bytes(b"\xd0\xcf\x11\xe0")
-    assert read_attachment(path) == ("", {})
+    text, images = read_attachment(path)
+    assert "не поддерживается" in text
+    assert ".docx" in text
+    assert images == {}
 
 
 def test_docx_text_is_extracted(tmp_path):

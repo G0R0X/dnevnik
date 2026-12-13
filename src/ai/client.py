@@ -189,18 +189,19 @@ def build_client(provider: str, model: str | None = None,
                  reasoning_effort: str | None = None) -> AIClient:
     """Собирает клиент по имени провайдера.
 
-    `model` переопределяет AI_MODEL, `reasoning_effort` — AI_REASONING_EFFORT.
+    `model` переопределяет модель провайдера, `reasoning_effort` — AI_REASONING_EFFORT.
+    Если модель не задана, у каждого провайдера своя по умолчанию: AI_MODEL
+    принадлежит RouterAI, и отправлять его в GigaChat нельзя (404).
     """
-    chosen = model or os.getenv("AI_MODEL")
     if provider == "gigachat":
         return GigaChatClient(
             credentials=os.getenv("GIGACHAT_API_KEY"),
             scope="GIGACHAT_API_PERS",
-            model=chosen or DEFAULT_GIGACHAT_MODEL,
+            model=model or DEFAULT_GIGACHAT_MODEL,
         )
     return RouterAIClient(
         api_key=os.getenv("ROUTERAI_API_KEY"),
-        model=chosen or DEFAULT_ROUTERAI_MODEL,
+        model=model or os.getenv("AI_MODEL") or DEFAULT_ROUTERAI_MODEL,
         reasoning_effort=reasoning_effort or os.getenv("AI_REASONING_EFFORT") or "medium",
         temperature=float(os.getenv("AI_TEMPERATURE") or 0),
     )

@@ -1,5 +1,6 @@
 """Решение домашних заданий с помощью ИИ (этап 4)."""
 
+import asyncio
 import json
 import logging
 import re
@@ -21,6 +22,10 @@ from file_handling.main import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Lock на задачу: параллельные клики по одной кнопке не должны платить дважды.
+# Словарь растёт на одну запись на задачу — это дешевле, чем гонки и дубли.
+_task_locks: dict[int, asyncio.Lock] = {}
 
 
 def _model_name() -> str:
@@ -242,9 +247,27 @@ async def _solve_retell(task_id: int, context: SolveContext) -> str:
 
 
 async def solve_task(task_id: int, targets: list[str] | None = None) -> str:
-    """Решает задачу по id. targets — решить только часть номеров этой задачи."""
+    """Решает задачу по id. targets — решить только часть номеров этой задачи.
+
+    Один lock на задачу: два ученика могут нажать «Решить с ИИ» одновременно,
+    и без него оба увидели бы пустой `solution` и заплатили за один и тот же
+    ответ дважды. Второй вызов дождётся первого и прочитает готовое из БД.
+    """
+    lock = _task_locks.get(task_id)
+    if lock is None:
+        lock = _task_locks[task_id] = asyncio.Lock()
+    async with lock:
+        return await _solve_task(task_id, targets)
+
+
+async def _solve_task(task_id: int, targets: list[str] | None = None) -> str:
     context = await load_solve_context(task_id)
     if context is None:
+        return ""
+    if context.status == TaskStatus.NOT_SOLVABLE:
+        # Устаревшая кнопка или прямой вызов из CLI: без материалов платный
+        # вызов всё равно вернёт отказ, так что ИИ не дёргаем.
+        logger.info("задача %d: статус not_solvable, ИИ не вызывается", task_id)
         return ""
     full_solve = targets is None
     if targets is None:

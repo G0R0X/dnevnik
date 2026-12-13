@@ -16,6 +16,7 @@ from aiohttp import ClientTimeout
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Update, ErrorEvent, Message, InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery, FSInputFile, BufferedInputFile, InputMediaPhoto, BotCommand
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.filters import Command
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
@@ -49,6 +50,17 @@ CONNECT_TIMEOUT = 10
 KEEPALIVE_TIMEOUT = 300
 KEEPALIVE_IDLE = 20
 
+# Апдейты обрабатываются параллельно, а соединений к Telegram держим три
+# (см. BotSession): long polling занимает одно, ответы идут по остальным и
+# не ждут, пока опрос отпустит соединение. Меньше — отправка ждёт освобождения
+# и на Windows висит до таймаута; десятками — лишние коннекты на этой сети
+# дороги. Long polling короткий (2 с): каждый его цикл — запрос через зеркало
+# Bot API (~43 тыс. в сутки), а длиннее он ничего не ускоряет.
+POLLING_TIMEOUT = 2
+# Сколько апдейтов обрабатываем одновременно: очередь из сотни задач держала бы
+# память и соединение без пользы.
+TASKS_CONCURRENCY_LIMIT = 20
+
 
 class BotSession(AiohttpSession):
     """Сессия к Telegram: IPv4, прокси из `BOT_PROXY` и быстрый обрыв коннекта.
@@ -72,6 +84,15 @@ class BotSession(AiohttpSession):
         super().__init__(proxy=BOT_PROXY, timeout=REQUEST_TIMEOUT, **kwargs)
         self._connector_init["family"] = socket.AF_INET
         self._connector_init["keepalive_timeout"] = KEEPALIVE_TIMEOUT
+        # Сколько соединений держать к Telegram. Одно оставлять нельзя: пока
+        # getUpdates висит на нём, отправка ответа ждёт освобождения, а коннектор
+        # отдаёт соединение снова опросу — на Windows ожидание тянется до
+        # таймаута (проверка на локальном макете Bot API: limit=1 — отправки по
+        # 30 с, limit=2 — 0.06 с). На такой сети работает уже открытое
+        # соединение, а новые почти не устанавливаются, поэтому лишние держим
+        # запасными, но не десятками.
+        self._connector_init["limit"] = 3
+        self._connector_init["limit_per_host"] = 3
         self._in_flight = 0
         self._last_request_at = 0.0
 
@@ -101,16 +122,16 @@ class BotSession(AiohttpSession):
     async def keep_alive(self, bot: Bot) -> None:
         """Пингует Telegram, пока бот занят своими делами — например, решает.
 
-        Пока идёт решение, в пуле простаивает единственное рабочее соединение.
-        Сервер закрывает то, которое молчит, и ответ уходит уже по новому —
-        а новое на такой сети почти не открывается. Пинг идёт по тому же
-        соединению из пула, поэтому коннекта не требует, и держит его живым.
+        Long polling само держит одно из соединений занятым, но между его
+        циклами бывают паузы (backoff после обрыва, старт), а сервер закрывает
+        то соединение, которое молчит. Пинг идёт по тому же соединению из пула,
+        поэтому коннекта не требует, и держит его живым.
         """
         while True:
             await asyncio.sleep(KEEPALIVE_IDLE / 2)
             idle = asyncio.get_running_loop().time() - self._last_request_at
             # Пока идёт long polling, соединение занято и так: пинг не нужен,
-            # а второй коннект только помешал бы.
+            # а лишний коннект только помешал бы.
             if self._in_flight or idle < KEEPALIVE_IDLE:
                 continue
             try:
@@ -184,6 +205,57 @@ class UserLogDispatcher(Dispatcher):
 
 
 dp = UserLogDispatcher()
+
+# Один чат — один обработчик за раз. Экраны ученика редактируют одно сообщение
+# и помнят `_last_message_id`, поэтому «день → урок → ответ» должны идти
+# в порядке нажатий, хотя апдейты разных чатов обрабатываются параллельно.
+_chat_locks: dict[int, asyncio.Lock] = {}
+# Версия экрана чата: растёт при каждой отрисовке. Долгий обработчик (ответ
+# ИИ) по ней понимает, что ученик за это время ушёл на другой экран, и кладёт
+# ответ отдельным сообщением, а не затирает то, что человек читает.
+_screen_version: dict[int, int] = {}
+
+
+def _event_chat_id(event) -> int | None:
+    """Чат события: у сообщения он свой, у кнопки — в прикреплённом."""
+    chat = getattr(event, "chat", None)
+    if chat is None:
+        chat = getattr(getattr(event, "message", None), "chat", None)
+    return getattr(chat, "id", None)
+
+
+def _chat_lock(chat_id: int) -> asyncio.Lock:
+    lock = _chat_locks.get(chat_id)
+    if lock is None:
+        lock = _chat_locks[chat_id] = asyncio.Lock()
+    return lock
+
+
+def _bump_screen(chat_id: int) -> None:
+    _screen_version[chat_id] = _screen_version.get(chat_id, 0) + 1
+
+
+class ChatOrderMiddleware(BaseMiddleware):
+    """Держит очередь нажатий внутри одного чата.
+
+    Ответ ИИ (`ai:`) очередь не занимает: пока модель думает, ученик может
+    листать дни и задания. Если он и правда ушёл, ответ придёт отдельным
+    сообщением (см. `_screen_version` в `show_answer`), если остался — ляжет
+    в тот же экран.
+    """
+
+    async def __call__(self, handler, event, data):
+        chat_id = _event_chat_id(event)
+        if chat_id is None:
+            return await handler(event, data)
+        if isinstance(event, CallbackQuery) and event.data.startswith("ai:"):
+            return await handler(event, data)
+        async with _chat_lock(chat_id):
+            return await handler(event, data)
+
+
+dp.message.outer_middleware(ChatOrderMiddleware())
+dp.callback_query.outer_middleware(ChatOrderMiddleware())
 
 # Отказы Telegram, которые не означают поломки бота: кнопку нажали, пока бот
 # перезапускался или висел на медленном зеркале, и апдейт пришёл с опозданием.
@@ -524,7 +596,9 @@ def generate_InlineKeyboardMarkup_for_card(year, week, day, subject_id, task, te
                 text="🧠 Пересказ с ИИ",
                 callback_data=f"ai:{year}:{week}:{day}:{subject_id}:{task.homework_id}:{task.id}")
         ])
-    if task.textbook_pages:
+    # Страницы показываем только при реальном учебнике: без него в задаче
+    # могли остаться номера из старой переподготовки.
+    if task.textbook_pages and textbook_path:
         pages = list(task.textbook_pages)
         prefix = f"pg:{year}:{week}:{day}:{subject_id}:{task.id}"
         lst.append([
@@ -624,6 +698,7 @@ async def _show_text(message: Message, text: str, markup=None,
     """
     if not rendered:
         text = to_html(text)
+    _bump_screen(message.chat.id)
     if message.from_user is not None and not message.from_user.is_bot:
         # Команда /settings приходит обычным сообщением ученика: его нельзя
         # редактировать, а после перезапуска бота _last_message_id пуст и
@@ -661,6 +736,7 @@ async def _show_photo(message: Message, image: bytes, filename: str,
     Из текстовой карточки страницу показать можно только заменой сообщения.
     """
     photo = BufferedInputFile(image, filename=filename)
+    _bump_screen(message.chat.id)
     if message.photo and _is_last(message):
         await _tg_request(
             lambda: message.edit_media(
@@ -675,6 +751,25 @@ async def _show_photo(message: Message, image: bytes, filename: str,
         lambda: message.answer_photo(
             photo, caption=caption, reply_markup=markup),
         "страница")
+    _remember(sent)
+    return sent
+
+
+async def _deliver_answer(message: Message, chat_id: int, screen: int,
+                          text: str, markup=None, rendered: bool = False) -> Message:
+    """Отдаёт готовый текст: в экран, если он не сменился, иначе новым сообщением.
+
+    `screen` — версия экрана сразу после «Решаю задание…». Пока шёл ИИ, ученик
+    мог уйти на другой экран: тогда текст нельзя класть в сообщение, которое
+    он сейчас читает. Новое сообщение внизу — и ответ останется в чате.
+    """
+    if _screen_version.get(chat_id, 0) == screen:
+        return await _show_text(message, text, markup, rendered=rendered)
+    if not rendered:
+        text = to_html(text)
+    sent = await _tg_request(
+        lambda: message.answer(text, reply_markup=markup, parse_mode="HTML"),
+        "ответ")
     _remember(sent)
     return sent
 
@@ -808,19 +903,18 @@ async def choose_group(callback: CallbackQuery):
     group_id = uuid.UUID(callback.data.split(":", 1)[1])
     async with SessionLocal() as session:
         user = await get_or_create_user(session, callback.from_user.id)
-        changed = await toggle_user_group(session, user.id, group_id)
+        # Старая кнопка группы, которую успели закрыть: выбор не меняется,
+        # а экран перерисовывается — ученик увидит актуальный список.
+        await toggle_user_group(session, user.id, group_id)
         text, markup = await _groups_screen(session, callback.from_user.id)
-    if not changed:
-        # Старая кнопка группы, которую успели закрыть.
-        await callback.message.answer("Эту группу сейчас выбрать нельзя.")
-        return
     await _show_text(callback.message, text, markup)
 
 
 @dp.callback_query(F.data.startswith("grp_locked:"))
 async def choose_locked_group(callback: CallbackQuery):
-    await callback.answer(
-        "Группу ещё не настроили — выбрать пока нельзя.", show_alert=True)
+    # Группу ещё не настроили: нажатие ничего не меняет и ничего не показывает.
+    # Ответить Telegram всё равно надо, иначе на кнопке останутся «часики».
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "grp_done")
@@ -1033,18 +1127,30 @@ async def show_answer(callback: CallbackQuery):
     task_id = int(task_id)
 
     await callback.answer()
+    chat_id = callback.message.chat.id
     async with SessionLocal() as session:
         group_ids = await _group_ids(session, callback.from_user.id)
         task = await get_homework_task_for_groups(session, task_id, group_ids)
     if task is None:
-        await callback.message.answer("Задание не найдено.")
+        async with _chat_lock(chat_id):
+            await callback.message.answer("Задание не найдено.")
+        return
+    if task.status == TaskStatus.NOT_SOLVABLE:
+        # Кнопка могла остаться в старом сообщении после переподготовки.
+        async with _chat_lock(chat_id):
+            await _show_text(callback.message,
+                             "Это задание нельзя выполнить текстом.")
         return
     is_retell = task.status == TaskStatus.RETELL
     progress = "Готовлю пересказ…" if is_retell else "Решаю задание…"
 
     # Если ниже экрана уже лежит файл вложения, экран переносится вниз:
     # иначе ответ разорвётся на «часть 1 → файл → часть 2».
-    message = await _show_text(callback.message, progress)
+    # Версию экрана запоминаем здесь: по ней видно, ушёл ли ученик, пока
+    # считался ИИ (очередь чата этот обработчик не занимает).
+    async with _chat_lock(chat_id):
+        message = await _show_text(callback.message, progress)
+        screen = _screen_version.get(chat_id, 0)
 
     keyboard = generate_InlineKeyboardMarkup_for_answer(
         year, week, day, subject_id, task_id)
@@ -1057,7 +1163,8 @@ async def show_answer(callback: CallbackQuery):
         error_text = ("Не получилось подготовить пересказ. Попробуй ещё раз."
                       if is_retell
                       else "Не получилось решить задание. Попробуй ещё раз.")
-        await _show_text(message, error_text, keyboard)
+        async with _chat_lock(chat_id):
+            await _deliver_answer(message, chat_id, screen, error_text, keyboard)
         return
 
     if not answer.strip():
@@ -1070,18 +1177,19 @@ async def show_answer(callback: CallbackQuery):
     chunks = split_html_message(header + answer)
     # Первую часть показываем в том же сообщении, остальные — новыми:
     # длинный ответ в одно сообщение Telegram не влезает.
-    message = await _show_text(
-        message, chunks[0],
-        keyboard if len(chunks) == 1 else None, rendered=True)
-    rest = chunks[1:]
-    for number, chunk in enumerate(rest):
-        last = number == len(rest) - 1
-        message = await _tg_request(
-            lambda chunk=chunk, last=last: message.answer(
-                chunk, reply_markup=keyboard if last else None,
-                parse_mode="HTML"),
-            "ответ")
-        _remember(message)
+    async with _chat_lock(chat_id):
+        message = await _deliver_answer(
+            message, chat_id, screen, chunks[0],
+            keyboard if len(chunks) == 1 else None, rendered=True)
+        rest = chunks[1:]
+        for number, chunk in enumerate(rest):
+            last = number == len(rest) - 1
+            message = await _tg_request(
+                lambda chunk=chunk, last=last: message.answer(
+                    chunk, reply_markup=keyboard if last else None,
+                    parse_mode="HTML"),
+                "ответ")
+            _remember(message)
 
 
 START_RETRY_PAUSE = 2
@@ -1116,19 +1224,20 @@ async def start_polling() -> None:
     Неудачный коннект обрывается через CONNECT_TIMEOUT, так что попытки идут
     примерно раз в 7 секунд.
 
-    Апдейты обрабатываются по одному (`handle_as_tasks=False`) не из экономии:
-    там, где провайдер режет Telegram, новые TCP-соединения почти не проходят,
-    а уже открытое соединение работает — aiohttp держит его в пуле и
-    переиспользует. При параллельной обработке (по умолчанию) ответ ученику
-    требует ВТОРОГО соединения, пока висит long polling getUpdates, и падает
-    с «Request timeout error». Последовательно ответ уходит по тому же
-    соединению, что и getUpdates, и доходит.
+    Апдейты обрабатываются параллельно (`handle_as_tasks=True`): пока один
+    ученик ждёт ИИ, остальные нажатия забираются и обрабатываются. Сеть — три
+    соединения в пуле (`limit=3` в BotSession): long polling занимает одно, а
+    ответы идут по остальным и не ждут, пока опрос его отпустит. Новых
+    коннектов при этом почти не открывается — на этой сети они удаются редко.
     """
     attempt = 0
     while True:
         attempt += 1
         try:
-            await dp.start_polling(bot, handle_as_tasks=False)
+            await dp.start_polling(
+                bot, handle_as_tasks=True,
+                polling_timeout=POLLING_TIMEOUT,
+                tasks_concurrency_limit=TASKS_CONCURRENCY_LIMIT)
             return
         except TelegramNetworkError as error:
             if attempt == 1:

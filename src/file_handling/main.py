@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import zipfile
 from pathlib import Path
@@ -9,6 +10,8 @@ import pymupdf
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 BOOKS_DIR = PROJECT_ROOT / "files" / "books"
 HOMEWORK_DIR = PROJECT_ROOT / "files" / "homework"
+
+logger = logging.getLogger(__name__)
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -383,6 +386,12 @@ def read_attachment(path: Path) -> tuple[str, dict[str, bytes]]:
         return _docx_text(path), {}
     if suffix == ".xlsx":
         return _xlsx_text(path), {}
+    if suffix == ".doc":
+        # Word 97-2003 — OLE-контейнер, а не ZIP: _docx_text его не разберёт.
+        logger.warning("вложение %s: формат .doc не поддерживается, нужен .docx или PDF",
+                       path.name)
+        return ("Файл Word 97-2003 (.doc) не поддерживается. "
+                "Приложите его в формате .docx или PDF."), {}
     if suffix in (".txt", ".md", ".csv"):
         return _read_text_file(path), {}
     return "", {}

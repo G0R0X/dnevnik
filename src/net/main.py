@@ -159,12 +159,7 @@ async def get_homework_for_week(year, week, token, http_session, subject_ids: di
         # В ответе API есть ДЗ, но в расписании дня нет урока с его id.
         logger.warning("неделя %d-W%02d: ДЗ без урока пропущено: %d",
                        year, week, without_lesson)
-    if duplicates:
-        # В дневнике бывает две записи с одинаковым содержимым; в БД
-        # остаётся одна, иначе в боте были бы две одинаковые кнопки.
-        logger.info("неделя %d-W%02d: одинаковых ДЗ свернуто: %d",
-                    year, week, duplicates)
-    return homs
+    return homs, duplicates
 
 
 def _sync_links(homework: homeworks.Homework,
@@ -245,7 +240,7 @@ async def write_new_data(year: int, week: int, token: Token, http_session: Clien
     в которую попал его предмет. Предмет без маршрута пропускается: иначе
     урок исчез бы из бота молча или попал не туда.
     """
-    data_from_api = await get_homework_for_week(
+    data_from_api, duplicates = await get_homework_for_week(
         year, week, token, http_session, subject_ids, diary_id)
     data_from_api_dict = {d.kiasuo_id: d for d in data_from_api}
     existing = await get_homeworks_by_kiasuo_ids(
@@ -290,7 +285,7 @@ async def write_new_data(year: int, week: int, token: Token, http_session: Clien
             "аккаунт %s: для предмета %d нет маршрута, ДЗ пропущены",
             account_title, subject_id)
     await write_homeworks(homs, db_session, http_session)
-    return homs
+    return homs, duplicates
 
 
 def sanitize_filename(filename: str) -> str:
@@ -493,6 +488,7 @@ async def sync_weeks(weeks: list[tuple[int, int]] | None = None, prepare: bool =
     new_homeworks: dict[int, homeworks.Homework] = {}
     routes_by_group = defaultdict(set)
     failed = 0
+    duplicates_total = 0
     async with ClientSession() as http_session:
         for account_id, title, diary_id, access_token, refresh_token in accounts:
             if not diary_id:
@@ -513,12 +509,15 @@ async def sync_weeks(weeks: list[tuple[int, int]] | None = None, prepare: bool =
                     tkn = Token(access_token, refresh_token,
                                 _token_saver(account_id))
                     added = 0
+                    duplicates = 0
                     for year, week in weeks:
-                        homs = await write_new_data(
+                        homs, week_duplicates = await write_new_data(
                             year, week, tkn, http_session, db_session,
                             title, diary_id, routes, subject_ids)
                         added += len(homs)
+                        duplicates += week_duplicates
                         new_homeworks.update((hw.id, hw) for hw in homs)
+                    duplicates_total += duplicates
                     logger.info("аккаунт %s: новых ДЗ %d", title, added)
             except Exception:
                 failed += 1
@@ -535,8 +534,9 @@ async def sync_weeks(weeks: list[tuple[int, int]] | None = None, prepare: bool =
             logger.exception("проверка маршрутов и расписания не удалась")
 
     homs = list(new_homeworks.values())
-    logger.info("синк недель %s: аккаунтов %d (ошибок %d), новых ДЗ %d, %.1f с",
-                names, len(accounts), failed, len(homs),
+    logger.info("синк недель %s: аккаунтов %d (ошибок %d), новых ДЗ %d, "
+                "дублей %d, %.1f с",
+                names, len(accounts), failed, len(homs), duplicates_total,
                 time.monotonic() - started)
 
     if prepare:

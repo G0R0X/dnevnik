@@ -24,8 +24,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = PROJECT_ROOT / "logs"
 
 # Telegram id того, кто сейчас обрабатывается. ContextVar, а не глобальная
-# переменная: у бота обработка последовательная, но воркер и CLI живут
-# отдельными процессами, а корутины могут накладываться.
+# переменная: бот обрабатывает апдейты разных чатов параллельно, у воркера
+# и CLI свои процессы — привязка должна быть у корутины, а не у процесса.
 _current_user: ContextVar[int | None] = ContextVar("log_user", default=None)
 
 # Время, уровень, [tg:<id>], имя модуля — по нему видно, откуда строка.
@@ -58,6 +58,27 @@ class UserFormatter(logging.Formatter):
         record.user = f" [tg:{user}]" if user else ""
         return super().format(record)
 
+
+class DispatcherNoiseFilter(logging.Filter):
+    """Глушит повторы сетевых ошибок aiogram.dispatcher.
+    """
+
+    RETRY = "Sleep for"
+    FETCH = "Failed to fetch updates"
+    KEEP_EVERY = 100
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._failed = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if self.RETRY in message:
+            return False
+        if self.FETCH in message:
+            self._failed += 1
+            return self._failed == 1 or self._failed % self.KEEP_EVERY == 0
+        return True
 
 
 def setup_logging(name: str = "dnevnik", level: str | None = None) -> None:
@@ -95,6 +116,11 @@ def setup_logging(name: str = "dnevnik", level: str | None = None) -> None:
     file_handler.setLevel(log_level)
     file_handler.setFormatter(formatter)
     root.addHandler(file_handler)
+
+    logging.getLogger("aiogram.dispatcher").addFilter(DispatcherNoiseFilter())
+    # «Running job / executed successfully» раз в 20 минут полезной
+    # информации не несёт; предупреждения о пропусках и падениях остаются.
+    logging.getLogger("apscheduler").setLevel(logging.WARNING)
 
 
 def _parse_level(value: str | None, default: int) -> int:

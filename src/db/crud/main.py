@@ -1,5 +1,6 @@
 from collections import defaultdict
 import asyncio
+import re
 import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 from db.models import account_subjects, accounts, classes, group_textbooks, homeworks, homework_files, homework_links, homework_tasks, schedule, study_groups, subjects, users
@@ -457,17 +458,49 @@ async def get_materials(session: AsyncSession, homework_id: int) -> tuple[list[h
     return files, links
 
 
+def _normalize_task_text(text: str) -> str:
+    """Приводит формулировку к виду для сопоставления задач при переподготовке."""
+    return re.sub(r"\s+", " ", (text or "").lower()).strip(" .,;:!?")
+
+
+def _solution_keys(task) -> tuple[tuple[str, tuple[str, ...]], str]:
+    instruction = _normalize_task_text(task.instruction)
+    targets = tuple(sorted(str(t) for t in (task.targets or [])))
+    return (instruction, targets), instruction
+
+
 async def rewrite_homework_tasks(session: AsyncSession, homework_id: int, tasks: list[homework_tasks.HomeworkTask], force: bool = False) -> bool:
-    if not force:
-        existing = await get_homework_tasks(session, homework_id)
-        if existing:
-            return False
+    existing = await get_homework_tasks(session, homework_id)
+    if existing and not force:
+        return False
+
+    # --force удаляет строки, но решения должны пережить переподготовку:
+    # иначе каждая правка текста ДЗ стирает уже оплаченные ответы.
+    solutions: dict[tuple[str, tuple[str, ...]], str] = {}
+    by_instruction: dict[str, list[str]] = defaultdict(list)
+    for task in existing:
+        if not task.solution:
+            continue
+        key, instruction = _solution_keys(task)
+        solutions[key] = task.solution
+        by_instruction[instruction].append(task.solution)
+
     await session.execute(
         delete(homework_tasks.HomeworkTask).where(
             homework_tasks.HomeworkTask.homework_id == homework_id)
     )
     for task in tasks:
         task.homework_id = homework_id
+        key, instruction = _solution_keys(task)
+        solution = solutions.get(key)
+        if solution is None:
+            # Формулировку могли поправить, а задача та же: если такая
+            # instruction одна, решение переносим.
+            candidates = by_instruction.get(instruction, [])
+            if len(candidates) == 1:
+                solution = candidates[0]
+        if solution:
+            task.solution = solution
         session.add(task)
     await session.commit()
     return True

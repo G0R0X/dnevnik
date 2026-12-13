@@ -14,6 +14,7 @@ from db.crud.main import (
 from db.session import SessionLocal
 from ai.client import AIClient, aiclient, search_client
 from ai import promts
+from ai.page_text import get_pages_text
 from ai.utils import extract_json
 from file_handling.main import (
     BOOKS_DIR,
@@ -233,6 +234,7 @@ async def prepare_homework(homework_id: int, force: bool = False) -> list[Homewo
         textbook_path = (await get_homework_textbook_path(session, homework_id)
                          if subject else None)
         has_files = bool(files)
+        has_links = bool(links)
 
         materials = []
         for f in files:
@@ -251,7 +253,8 @@ async def prepare_homework(homework_id: int, force: bool = False) -> list[Homewo
 
     result_tasks: list[HomeworkTask] = []
     for item in tasks_data:
-        result = await _resolve_task(item, textbook_path, has_files)
+        result = await _resolve_task(
+            item, textbook_path, has_files=has_files, has_links=has_links)
         if result is not None:
             result_tasks.extend(_split_retell_task(result, textbook_path))
 
@@ -265,9 +268,31 @@ async def prepare_homework(homework_id: int, force: bool = False) -> list[Homewo
     async with SessionLocal() as session:
         await rewrite_homework_tasks(session, homework_id, result_tasks,
                                      force=force)
+    await _warm_retell_text(homework_id, textbook_path, result_tasks)
     logger.info("ДЗ %d (%s): подготовлено задач %d",
                 homework_id, subject_name, len(result_tasks))
     return result_tasks
+
+
+async def _warm_retell_text(homework_id: int, textbook_path: str | None,
+                            tasks: list[HomeworkTask]) -> None:
+    """Заранее распознаёт страницы пересказа: клик в боте не ждёт OCR.
+
+    Прогрев не спешит, поэтому идёт бесплатным профилем (`OCR_WARMUP_PROVIDER`,
+    по умолчанию GigaChat). Результат ложится в кэш, и клик ученика уже
+    распознаёт только недостающие страницы быстрой моделью.
+    """
+    if not textbook_path:
+        return
+    for task in tasks:
+        if task.status != TaskStatus.RETELL or not task.textbook_pages:
+            continue
+        try:
+            await get_pages_text(textbook_path, list(task.textbook_pages),
+                                 warmup=True)
+        except Exception:
+            logger.exception("ДЗ %d: не удалось прогреть текст пересказа",
+                             homework_id)
 
 
 # «§27.28», «§5–6», «§5 и 6» — группа номеров параграфов в тексте задания.
@@ -358,13 +383,18 @@ def _pages_to_pdf(pages: list[int], textbook_path: str | None) -> list[int]:
     return [printed_to_pdf(textbook_path, page) for page in pages]
 
 
-async def _resolve_task(item: dict, textbook_path: str | None, has_files: bool = False) -> HomeworkTask | None:
+async def _resolve_task(item: dict, textbook_path: str | None,
+                        has_files: bool = False,
+                        has_links: bool = False) -> HomeworkTask | None:
     instruction = (item.get("instruction") or "").strip()
     if not instruction:
         return None
     status = (item.get("status") or "").strip().lower()
-    pages = _pages_to_pdf(
-        _parse_page_numbers(item.get("textbook_pages") or []), textbook_path)
+    raw_pages = _parse_page_numbers(item.get("textbook_pages") or [])
+    # Без учебника печатные номера — страницы несуществующей книги. В БД их
+    # не сохраняем: иначе бот предлагает открыть страницу, которой нет.
+    pages = _pages_to_pdf(raw_pages, textbook_path) if textbook_path else []
+    needs_textbook = bool(item.get("needs_textbook"))
     raw_paragraphs = item.get("textbook_paragraphs") or []
     paragraphs = [int(p) for p in raw_paragraphs if str(p).strip().isdigit()]
     unit = _unit_from_text(instruction, *(str(p) for p in raw_paragraphs))
@@ -410,21 +440,57 @@ async def _resolve_task(item: dict, textbook_path: str | None, has_files: bool =
         )
 
     if (status in ("ready", "needs_materials", "needs_clarification")
-            and targets and textbook_path):
+            and textbook_path):
         # Индекс знает, где номера напечатаны, — он точнее страниц из текста
         # ДЗ (там могут быть страницы словаря или приложения).
-        found, missing = find_pages_by_targets(
-            textbook_path, targets, unit)
-        if found and not missing:
-            # Страницы из текста ДЗ не выбрасываем: в английском задание
-            # «Упр.22-27. Стр.238-239» ссылается и на упражнения, и на
-            # словарь, который как раз на 238–239.
-            pages = sorted(
-                set(pages)
-                | set(_add_continuation_pages(
-                    found, _total_pages(textbook_path))))
+        missing: list[str] = []
+        if targets:
+            found, missing = find_pages_by_targets(
+                textbook_path, targets, unit)
+            if found:
+                # Страницы из текста ДЗ не выбрасываем: в английском задание
+                # «Упр.22-27. Стр.238-239» ссылается и на упражнения, и на
+                # словарь, который как раз на 238–239. Частичный результат
+                # тоже нужен: остальные номера доищем ниже.
+                pages = sorted(
+                    set(pages)
+                    | set(_add_continuation_pages(
+                        found, _total_pages(textbook_path))))
+        if not pages and paragraphs:
+            # Индекс не дал ни одной страницы (его нет или номера не нашлись) —
+            # ищем по страницам параграфа. Без этого задача уходила бы в ИИ
+            # с одними номерами и возвращала бы отказ.
+            try:
+                searched = await search_task_pages(
+                    instruction, missing, textbook_path, paragraphs, unit)
+            except Exception:
+                searched = []
+            pages = sorted(set(pages) | set(searched))
 
     if status == "ready":
+        if (not textbook_path and not has_files and not has_links
+                and (needs_textbook or paragraphs or raw_pages or targets)):
+            # Задание ссылается на книгу, которой у группы нет: решать не по
+            # чему. Задачи без ссылки на книгу («повторить типы реакций»)
+            # остаются ready — их ИИ выполнит общими знаниями.
+            return HomeworkTask(
+                instruction=instruction,
+                status=TaskStatus.NOT_SOLVABLE,
+                textbook_paragraphs=paragraphs or None,
+                textbook_pages=None,
+                targets=targets or None,
+            )
+        if (textbook_path and not pages and not has_files and not has_links
+                and (needs_textbook or raw_paragraphs)):
+            # Учебник есть, но задание в нём найти не удалось: решать не по
+            # чему, а пустой вызов ИИ дал бы только пересказ номера.
+            return HomeworkTask(
+                instruction=instruction,
+                status=TaskStatus.NOT_SOLVABLE,
+                textbook_paragraphs=paragraphs or None,
+                textbook_pages=None,
+                targets=targets or None,
+            )
         return HomeworkTask(
             instruction=instruction,
             status=TaskStatus.READY,
@@ -446,7 +512,7 @@ async def _resolve_task(item: dict, textbook_path: str | None, has_files: bool =
     # из текста ДЗ, параграф учебника или приложенный файл. «Стр.126.» —
     # это не «непонятно что делать», а задание по конкретной странице.
     if status in ("needs_materials", "needs_clarification"):
-        if pages:
+        if pages and textbook_path:
             return HomeworkTask(
                 instruction=instruction,
                 status=TaskStatus.READY,
@@ -454,22 +520,8 @@ async def _resolve_task(item: dict, textbook_path: str | None, has_files: bool =
                 textbook_pages=sorted(set(pages)) or None,
                 targets=targets or None,
             )
-        if paragraphs and textbook_path:
-            try:
-                final_pages = await search_task_pages(
-                    instruction, targets, textbook_path, paragraphs, unit)
-            except Exception:
-                final_pages = []
-            if final_pages:
-                return HomeworkTask(
-                    instruction=instruction,
-                    status=TaskStatus.READY,
-                    textbook_paragraphs=paragraphs,
-                    textbook_pages=sorted(set(final_pages)) or None,
-                    targets=targets or None,
-                )
-        if has_files:
-            # материал — приложенный файл, его содержимое прочитает solve.py
+        if has_files or has_links:
+            # материал — приложенный файл или ссылка, их прочитает solve.py
             return HomeworkTask(
                 instruction=instruction,
                 status=TaskStatus.READY,
