@@ -4,7 +4,7 @@ from db.crud.main import get_account_routes, get_accounts, get_classes_with_grou
 from net.schemas import ScheduleResponse, Lesson
 from dotenv import load_dotenv
 import asyncio
-from aiohttp import ClientSession
+from aiohttp import ClientError, ClientSession
 from db.session import SessionLocal
 from db.models import homeworks, homework_files, homework_links, schedule, subjects, homework_tasks
 import logging
@@ -22,6 +22,20 @@ logger = logging.getLogger(__name__)
 
 
 url_refresh = "https://diaryapi.kiasuo.ru/diary/refresh"
+
+NETWORK_ERRORS = (ClientError, asyncio.TimeoutError, OSError)
+
+
+def _is_network_error(error: BaseException) -> bool:
+    """Сетевая ошибка (своя или в цепочке cause/context), а не баг в коде."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        if isinstance(current, NETWORK_ERRORS):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class Token():
@@ -489,6 +503,7 @@ async def sync_weeks(weeks: list[tuple[int, int]] | None = None, prepare: bool =
     routes_by_group = defaultdict(set)
     failed = 0
     duplicates_total = 0
+    network_failures: list[tuple[str, Exception]] = []
     async with ClientSession() as http_session:
         for account_id, title, diary_id, access_token, refresh_token in accounts:
             if not diary_id:
@@ -519,9 +534,19 @@ async def sync_weeks(weeks: list[tuple[int, int]] | None = None, prepare: bool =
                         new_homeworks.update((hw.id, hw) for hw in homs)
                     duplicates_total += duplicates
                     logger.info("аккаунт %s: новых ДЗ %d", title, added)
-            except Exception:
+            except Exception as error:
                 failed += 1
-                logger.exception("аккаунт %s: синк не удался", title)
+                if _is_network_error(error):
+                    # Обрыв сети или 5xx дневника — не баг синка: полный
+                    # трейсбек на каждый аккаунт каждые 20 минут забивал лог.
+                    network_failures.append((title, error))
+                else:
+                    logger.exception("аккаунт %s: синк не удался", title)
+
+    if network_failures:
+        titles = ", ".join(title for title, _ in network_failures)
+        logger.warning("нет связи с дневником (аккаунты: %s): %s",
+                       titles, network_failures[0][1])
 
     if routes_by_group:
         try:

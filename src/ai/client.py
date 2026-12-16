@@ -36,6 +36,10 @@ def _as_messages(messages) -> list[dict]:
     return list(messages)
 
 
+class ModelRefusal(Exception):
+    """Провайдер явно сообщил об отказе модели."""
+
+
 class AIClient:
     """Общий интерфейс: текст или текст с картинками → строка ответа."""
 
@@ -93,7 +97,10 @@ class RouterAIClient(AIClient):
     async def generate(self, messages) -> str:
         data = await self._post(self._payload(messages))
         self.last_usage = data.get("usage") or {}
-        return data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        if choice.get("finish_reason") == "content_filter" or choice["message"].get("refusal"):
+            raise ModelRefusal()
+        return choice["message"]["content"]
 
     async def generate_with_images(self, messages, images: dict[str, bytes]) -> str:
         """Текст первым, затем картинки data URL (так рекомендует RouterAI)."""

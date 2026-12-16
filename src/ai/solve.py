@@ -64,7 +64,25 @@ class SolveContext:
         return {**self.page_images, **self.attachment_images}
 
 
-def build_solve_prompt(context: SolveContext, targets: list[str]) -> list[dict]:
+def _with_feedback(messages: list[dict], feedback: str | None,
+                   previous_answer: str | None) -> list[dict]:
+    """Дописывает правку: прошлый ответ модели и замечание к нему.
+
+    Модель видит свой ответ как `assistant`, поэтому правка идёт от того
+    ответа, который ученик читает сейчас, а не от общего из БД.
+    """
+    if not feedback:
+        return messages
+    return messages + [
+        {"role": "assistant", "content": previous_answer or ""},
+        {"role": "user", "content": json.dumps({"feedback": feedback},
+                                               ensure_ascii=False)},
+    ]
+
+
+def build_solve_prompt(context: SolveContext, targets: list[str],
+                       feedback: str | None = None,
+                       previous_answer: str | None = None) -> list[dict]:
     """Собирает промпт: каркас + блоки под то, что реально приложено."""
     requirements = promts.SOLVE_REQUIREMENTS
     if len(targets) > 1:
@@ -77,6 +95,8 @@ def build_solve_prompt(context: SolveContext, targets: list[str]) -> list[dict]:
             if context.attachment_images or context.attachment_texts else ""),
         requirements=requirements,
     )
+    if feedback:
+        system += promts.SOLVE_FEEDBACK_BLOCK
     user_data = {
         "subject": context.subject_name,
         "instruction": context.instruction,
@@ -85,13 +105,15 @@ def build_solve_prompt(context: SolveContext, targets: list[str]) -> list[dict]:
     }
     if context.attachment_texts:
         user_data["attachments"] = context.attachment_texts
-    return [
+    return _with_feedback([
         {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(user_data, ensure_ascii=False)},
-    ]
+    ], feedback, previous_answer)
 
 
-def build_retell_prompt(context: SolveContext, text: str) -> list[dict]:
+def build_retell_prompt(context: SolveContext, text: str,
+                        feedback: str | None = None,
+                        previous_answer: str | None = None) -> list[dict]:
     """Промпт пересказа: модель получает текст страниц, а не картинки."""
     user_data = {
         "subject": context.subject_name,
@@ -99,10 +121,13 @@ def build_retell_prompt(context: SolveContext, text: str) -> list[dict]:
         "paragraphs": context.textbook_paragraphs,
         "text": text,
     }
-    return [
-        {"role": "system", "content": promts.RETELL_PARAGRAPH_PROMT},
+    system = promts.RETELL_PARAGRAPH_PROMT
+    if feedback:
+        system += promts.SOLVE_FEEDBACK_BLOCK
+    return _with_feedback([
+        {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(user_data, ensure_ascii=False)},
-    ]
+    ], feedback, previous_answer)
 
 
 async def load_solve_context(task_id: int) -> SolveContext | None:
@@ -217,7 +242,9 @@ def _strip_plan(text: str) -> str:
     return rest or text
 
 
-async def _solve_retell(task_id: int, context: SolveContext) -> str:
+async def _solve_retell(task_id: int, context: SolveContext,
+                        feedback: str | None = None,
+                        previous_answer: str | None = None) -> str:
     """Читает текст параграфа и готовит по нему пересказ."""
     if not context.textbook_path or not context.textbook_pages:
         logger.warning("задача %d: пересказ без страниц учебника", task_id)
@@ -231,36 +258,60 @@ async def _solve_retell(task_id: int, context: SolveContext) -> str:
         logger.warning("задача %d: не удалось получить текст параграфа", task_id)
         return ""
 
-    logger.info("ИИ: пересказ задачи %d (%s, %s), модель %s: текст %d страниц за %.1f с",
-                task_id, context.subject_name, paragraphs, _model_name(),
-                len(context.textbook_pages), text_seconds)
+    if not feedback:
+        logger.info("ИИ: пересказ задачи %d (%s, %s), модель %s: текст %d страниц за %.1f с",
+                    task_id, context.subject_name, paragraphs, _model_name(),
+                    len(context.textbook_pages), text_seconds)
     started = time.perf_counter()
-    answer = await aiclient.generate(build_retell_prompt(context, text))
+    answer = await aiclient.generate(
+        build_retell_prompt(context, text, feedback, previous_answer))
     seconds = time.perf_counter() - started
     answer = _strip_plan(_clean_answer(answer))
     if answer:
-        async with SessionLocal() as session:
-            await save_task_solution(session, task_id, answer)
-        logger.info("ИИ: пересказ задачи %d готов за %.1f с, символов %d%s",
-                    task_id, seconds, len(answer), _usage_note())
+        # Правка — личная: общий пересказ в `solution` не перезаписываем.
+        if not feedback:
+            async with SessionLocal() as session:
+                await save_task_solution(session, task_id, answer)
+        if feedback:
+            logger.info("ИИ: перерешение задачи %d готово за %.1f с, символов %d%s",
+                        task_id, seconds, len(answer), _usage_note())
+        else:
+            logger.info("ИИ: пересказ задачи %d готов за %.1f с, символов %d%s",
+                        task_id, seconds, len(answer), _usage_note())
     return answer
 
 
-async def solve_task(task_id: int, targets: list[str] | None = None) -> str:
+async def solve_task(task_id: int, targets: list[str] | None = None,
+                     feedback: str | None = None,
+                     previous_answer: str | None = None,
+                     revision_id: int | None = None) -> str:
     """Решает задачу по id. targets — решить только часть номеров этой задачи.
+
+    `feedback` — замечание ученика: ответ переделывается от `previous_answer`,
+    общий `solution` не читается и не пишется. `revision_id` нужен только
+    для лога (был ли ответ базовым или это уже правка правки).
 
     Один lock на задачу: два ученика могут нажать «Решить с ИИ» одновременно,
     и без него оба увидели бы пустой `solution` и заплатили за один и тот же
     ответ дважды. Второй вызов дождётся первого и прочитает готовое из БД.
+    Правку очередь не держит: она общий ответ не трогает, а ждать чужую
+    правку той же задачи незачем.
     """
+    if feedback:
+        return await _solve_task(task_id, targets, feedback, previous_answer,
+                                 revision_id)
     lock = _task_locks.get(task_id)
     if lock is None:
         lock = _task_locks[task_id] = asyncio.Lock()
     async with lock:
-        return await _solve_task(task_id, targets)
+        return await _solve_task(task_id, targets, feedback, previous_answer,
+                                 revision_id)
 
 
-async def _solve_task(task_id: int, targets: list[str] | None = None) -> str:
+async def _solve_task(task_id: int, targets: list[str] | None = None,
+                      feedback: str | None = None,
+                      previous_answer: str | None = None,
+                      revision_id: int | None = None) -> str:
     context = await load_solve_context(task_id)
     if context is None:
         return ""
@@ -269,20 +320,30 @@ async def _solve_task(task_id: int, targets: list[str] | None = None) -> str:
         # вызов всё равно вернёт отказ, так что ИИ не дёргаем.
         logger.info("задача %d: статус not_solvable, ИИ не вызывается", task_id)
         return ""
+    if feedback and not previous_answer:
+        logger.warning("задача %d: правка без предыдущего ответа", task_id)
+        return ""
     full_solve = targets is None
     if targets is None:
         targets = context.targets
-        if context.solution:
+        if context.solution and not feedback:
             logger.info("задача %d: ответ уже есть в БД, ИИ не вызывается", task_id)
             return context.solution
 
-    if context.status == TaskStatus.RETELL:
-        return await _solve_retell(task_id, context)
+    if feedback:
+        source = f"от правки {revision_id}" if revision_id else "от базового ответа"
+        logger.info("ИИ: перерешение задачи %d (%s), модель %s, %s, замечание %d символов",
+                    task_id, context.subject_name, _model_name(), source,
+                    len(feedback))
 
-    prompt = build_solve_prompt(context, targets)
-    logger.info("ИИ: решение задачи %d (%s), модель %s, номеров %d%s",
-                task_id, context.subject_name, _model_name(), len(targets),
-                ", с картинками" if context.images else "")
+    if context.status == TaskStatus.RETELL:
+        return await _solve_retell(task_id, context, feedback, previous_answer)
+
+    prompt = build_solve_prompt(context, targets, feedback, previous_answer)
+    if not feedback:
+        logger.info("ИИ: решение задачи %d (%s), модель %s, номеров %d%s",
+                    task_id, context.subject_name, _model_name(), len(targets),
+                    ", с картинками" if context.images else "")
     started = time.perf_counter()
     if context.images:
         answer = await aiclient.generate_with_images(prompt, context.images)
@@ -290,11 +351,13 @@ async def _solve_task(task_id: int, targets: list[str] | None = None) -> str:
         answer = await aiclient.generate(prompt)
     seconds = time.perf_counter() - started
     answer = _clean_answer(answer)
-    logger.info("ИИ: решение задачи %d готово за %.1f с, символов %d%s",
+    logger.info("ИИ: %s задачи %d готово за %.1f с, символов %d%s",
+                "перерешение" if feedback else "решение",
                 task_id, seconds, len(answer), _usage_note())
 
-    # частичное решение не сохраняем: иначе оно затрёт ответ по всему заданию
-    if full_solve and answer:
+    # частичное решение не сохраняем: иначе оно затрёт ответ по всему заданию;
+    # правку не сохраняем никогда — она личная и живёт в solution_revisions
+    if full_solve and answer and not feedback:
         async with SessionLocal() as session:
             await save_task_solution(session, task_id, answer)
     return answer

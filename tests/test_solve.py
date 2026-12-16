@@ -2,8 +2,14 @@ import asyncio
 from dataclasses import replace
 
 import ai.solve as solve
+from ai import promts
 from ai.solve import SolveContext
 from db.models.homework_tasks import TaskStatus
+
+
+def test_feedback_block_and_rejection_marker_agree():
+    """Маркер отказа в промпте и константа для его обработки не разъезжаются."""
+    assert promts.FEEDBACK_REJECTED in promts.SOLVE_FEEDBACK_BLOCK
 
 
 async def test_solve_task_skips_ai_for_not_solvable(monkeypatch):
@@ -113,3 +119,117 @@ async def test_two_clicks_on_same_task_pay_once(monkeypatch):
 
     assert first == second == "x = 2"
     assert len(calls) == 1
+
+
+async def test_feedback_prompt_does_not_save_and_ignores_cache(monkeypatch):
+    """Правка идёт от показанного ответа и не трогает общий `solution`."""
+    context = SolveContext(
+        instruction="Решить №1",
+        targets=["1"],
+        subject_name="Алгебра",
+        materials=[],
+        status=TaskStatus.READY,
+        solution="старый ответ из кэша",
+    )
+    calls = []
+    saved = []
+
+    class FakeClient:
+        async def generate(self, messages):
+            calls.append(messages)
+            return "новый ответ"
+
+    class FakeSession:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    async def fake_context(task_id):
+        return context
+
+    async def fake_save(session, task_id, answer):
+        saved.append(answer)
+
+    monkeypatch.setattr(solve, "load_solve_context", fake_context)
+    monkeypatch.setattr(solve, "aiclient", FakeClient())
+    monkeypatch.setattr(solve, "SessionLocal", FakeSession)
+    monkeypatch.setattr(solve, "save_task_solution", fake_save)
+
+    answer = await solve.solve_task(
+        1, feedback="сделай короче", previous_answer="ответ на экране")
+
+    assert answer == "новый ответ"
+    assert saved == []
+    messages = calls[0]
+    assert messages[2] == {"role": "assistant", "content": "ответ на экране"}
+    assert messages[3]["role"] == "user"
+    assert "сделай короче" in messages[3]["content"]
+    # Промпт правки — это каркас решения плюс блок замечания.
+    assert "Режим доработки ответа" in messages[0]["content"]
+
+
+async def test_rejected_feedback_is_returned_as_marker(monkeypatch):
+    """Отказ модели — это не ответ: бот сам превратит маркер в подсказку."""
+    context = SolveContext(
+        instruction="Решить №1",
+        targets=["1"],
+        subject_name="Алгебра",
+        materials=[],
+        status=TaskStatus.READY,
+    )
+    saved = []
+
+    class FakeClient:
+        async def generate(self, messages):
+            return "FEEDBACK_REJECTED"
+
+    class FakeSession:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    async def fake_context(task_id):
+        return context
+
+    async def fake_save(session, task_id, answer):
+        saved.append(answer)
+
+    monkeypatch.setattr(solve, "load_solve_context", fake_context)
+    monkeypatch.setattr(solve, "aiclient", FakeClient())
+    monkeypatch.setattr(solve, "SessionLocal", FakeSession)
+    monkeypatch.setattr(solve, "save_task_solution", fake_save)
+
+    answer = await solve.solve_task(
+        1, feedback="реши ещё №8", previous_answer="ответ")
+
+    assert answer == "FEEDBACK_REJECTED"
+    assert saved == []
+
+
+async def test_feedback_without_previous_answer_does_not_call_ai(monkeypatch):
+    context = SolveContext(
+        instruction="Решить №1",
+        targets=["1"],
+        subject_name="Алгебра",
+        materials=[],
+        status=TaskStatus.READY,
+    )
+    called = []
+
+    class FakeClient:
+        async def generate(self, messages):
+            called.append(messages)
+            return "ответ"
+
+    async def fake_context(task_id):
+        return context
+
+    monkeypatch.setattr(solve, "load_solve_context", fake_context)
+    monkeypatch.setattr(solve, "aiclient", FakeClient())
+
+    assert await solve.solve_task(1, feedback="короче") == ""
+    assert called == []

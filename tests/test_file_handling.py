@@ -27,6 +27,10 @@ from file_handling.main import (
     ("Task 3", "3"),
     ("43.4", "43.4"),
     ("Вопросы №3", "вопросы №3"),
+    ("№858 (1 столбик)", "858"),
+    ("831 (1,3)", "831"),
+    ("796 задания 4-6", "796"),
+    ("22 (a)", "22"),
 ])
 def test_normalize_target(value, expected):
     assert normalize_target(value) == expected

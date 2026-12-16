@@ -19,6 +19,7 @@ import db.models.homework_files   # noqa: F401
 import db.models.homework_links   # noqa: F401
 import db.models.homework_tasks   # noqa: F401
 import db.models.schedule         # noqa: F401
+import db.models.solution_revisions  # noqa: F401
 import db.models.subjects         # noqa: F401
 import db.models.study_groups     # noqa: F401
 import db.models.users            # noqa: F401

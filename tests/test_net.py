@@ -369,6 +369,18 @@ async def test_sync_continues_after_account_failure(monkeypatch):
     assert calls == [2, ("prepare", 42)]
 
 
+def test_network_error_detection():
+    from aiohttp import ClientConnectionError
+    from net.main import _is_network_error
+
+    assert _is_network_error(ClientConnectionError("reset"))
+    assert _is_network_error(TimeoutError("timeout"))
+    wrapped = RuntimeError("upper")
+    wrapped.__cause__ = ClientConnectionError("reset")
+    assert _is_network_error(wrapped)
+    assert not _is_network_error(RuntimeError("баг в коде"))
+
+
 async def test_sync_filters_one_account(monkeypatch):
     from types import SimpleNamespace
     from net import main as net_main

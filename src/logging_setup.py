@@ -65,7 +65,10 @@ class DispatcherNoiseFilter(logging.Filter):
 
     RETRY = "Sleep for"
     FETCH = "Failed to fetch updates"
-    KEEP_EVERY = 100
+    # При долгом обрыве сети polling перезапускается тысячи раз: за 11 часов
+    # вышло ~7500 попыток. Раньше каждая сотая писалась ERROR — 74 строки,
+    # теперь первая и каждая тысячная (примерно раз в 1.5 часа).
+    KEEP_EVERY = 1000
 
     def __init__(self) -> None:
         super().__init__()

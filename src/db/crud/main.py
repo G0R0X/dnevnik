@@ -3,11 +3,11 @@ import asyncio
 import re
 import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
-from db.models import account_subjects, accounts, classes, group_textbooks, homeworks, homework_files, homework_links, homework_tasks, schedule, study_groups, subjects, users
+from db.models import account_subjects, accounts, classes, group_textbooks, homeworks, homework_files, homework_links, homework_tasks, schedule, solution_revisions, study_groups, subjects, users
 from db.models.homework_tasks import TaskStatus
-from sqlalchemy import select, and_, delete, or_
+from sqlalchemy import select, and_, delete, func, or_
 from sqlalchemy.orm import selectinload
-from datetime import date
+from datetime import date, datetime
 from aiohttp import ClientSession
 
 
@@ -554,6 +554,71 @@ async def save_task_solution(session: AsyncSession, task_id: int, answer: str):
         return
     task.solution = answer
     await session.commit()
+
+
+async def start_solution_revision(session: AsyncSession, task_id: int, user_id: int,
+                                  comment: str) -> solution_revisions.SolutionRevision:
+    """Заводит попытку правки до вызова ИИ: её считает лимит."""
+    revision = solution_revisions.SolutionRevision(
+        task_id=task_id, user_id=user_id, comment=comment)
+    session.add(revision)
+    await session.commit()
+    return revision
+
+
+async def finish_solution_revision(session: AsyncSession, revision_id: int,
+                                   answer: str | None) -> None:
+    revision = await session.get(
+        solution_revisions.SolutionRevision, revision_id)
+    if revision is None:
+        return
+    revision.answer = answer
+    await session.commit()
+
+
+async def count_solution_revisions(session: AsyncSession, user_id: int,
+                                   task_id: int, since: datetime) -> int:
+    """Сколько правок этой задачи ученик запросил после `since`."""
+    result = await session.execute(
+        select(func.count())
+        .select_from(solution_revisions.SolutionRevision)
+        .where(and_(
+            solution_revisions.SolutionRevision.user_id == user_id,
+            solution_revisions.SolutionRevision.task_id == task_id,
+            solution_revisions.SolutionRevision.created_at > since,
+        ))
+    )
+    return result.scalar_one()
+
+
+async def get_solution_revision(session: AsyncSession, revision_id: int, user_id: int,
+                                task_id: int) -> solution_revisions.SolutionRevision | None:
+    """Правка конкретного ученика к конкретной задаче. Чужая — None."""
+    result = await session.execute(
+        select(solution_revisions.SolutionRevision).where(and_(
+            solution_revisions.SolutionRevision.id == revision_id,
+            solution_revisions.SolutionRevision.user_id == user_id,
+            solution_revisions.SolutionRevision.task_id == task_id,
+        ))
+    )
+    return result.scalar_one_or_none()
+
+
+async def get_solution_revisions(session: AsyncSession, user_id: int, task_id: int,
+                                 limit: int = 10) -> list[solution_revisions.SolutionRevision]:
+    """Правки этой задачи этого ученика: сначала новые."""
+    result = await session.execute(
+        select(solution_revisions.SolutionRevision).where(and_(
+            solution_revisions.SolutionRevision.user_id == user_id,
+            solution_revisions.SolutionRevision.task_id == task_id,
+        )).order_by(
+            # created_at у пачки правок может совпасть (now() — время операции),
+            # поэтому порядок добираем по id.
+            solution_revisions.SolutionRevision.created_at.desc(),
+            solution_revisions.SolutionRevision.id.desc(),
+        ).limit(limit)
+    )
+    return list(result.scalars().all())
 
 
 async def main():

@@ -1,10 +1,13 @@
 from db.crud.main import get_solvable_homework_tasks
 from ai.solve import solve_task
+from ai.client import ModelRefusal
 from file_handling.main import BOOKS_DIR, get_attachment_path, get_count_of_pages, get_textbook_pages, pdf_to_printed
+from ai import promts
+from db.crud.main import count_solution_revisions, finish_solution_revision, get_solution_revision, get_solution_revisions, start_solution_revision
 from db.crud.main import get_class, get_class_groups, get_classes, get_effective_group_ids, get_homework, get_homework_file_for_groups, get_homework_for_lesson, get_homework_marks_for_day, get_homework_task_for_groups, get_homework_textbook_path, get_or_create_user, get_schedule_for_day, get_subject_names, get_user_group_ids, selection_ready, set_user_class, toggle_user_group
 from db.session import SessionLocal
 from db.models.homework_tasks import TaskStatus
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import asyncio
 import html
@@ -17,6 +20,8 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.types import Update, ErrorEvent, Message, InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery, FSInputFile, BufferedInputFile, InputMediaPhoto, BotCommand
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.filters import Command
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
@@ -60,6 +65,31 @@ POLLING_TIMEOUT = 2
 # Сколько апдейтов обрабатываем одновременно: очередь из сотни задач держала бы
 # память и соединение без пользы.
 TASKS_CONCURRENCY_LIMIT = 20
+
+# Правки ответа: сколько раз за сутки можно перерешать одну задачу и сколько
+# символов влезает в своё замечание. Лимит считается по таблице, поэтому
+# перезапуск бота его не сбрасывает.
+FIX_LIMIT = 5
+FIX_WINDOW = timedelta(hours=24)
+FIX_COMMENT_LIMIT = 300
+
+# История правок: сколько последних показывать в списке и как называть
+# пресеты. В БД лежит текст замечания, а в списке удобнее «Короче».
+FIX_HISTORY_LIMIT = 10
+FIX_PRESET_NAMES = {"short": "Короче", "detail": "Подробнее",
+                    "reword": "Другими словами"}
+
+# Действия правки, которые берут очередь чата сами: перерешение ждёт ИИ,
+# «Отмена» возвращает ответ через `_render_answer`. Остальные (меню, ввод
+# замечания) идут под очередью middleware и замок повторно не берут:
+# `asyncio.Lock` не реентрантный, второй захват в том же обработчике — вечное
+# ожидание.
+UNLOCKED_FIX_ACTIONS = set(promts.SOLVE_FEEDBACK_PRESETS) | {"cancel"}
+
+
+class FixFlow(StatesGroup):
+    """Ожидание своего замечания к ответу."""
+    waiting_comment = State()
 
 
 class BotSession(AiohttpSession):
@@ -238,24 +268,56 @@ def _bump_screen(chat_id: int) -> None:
 class ChatOrderMiddleware(BaseMiddleware):
     """Держит очередь нажатий внутри одного чата.
 
-    Ответ ИИ (`ai:`) очередь не занимает: пока модель думает, ученик может
-    листать дни и задания. Если он и правда ушёл, ответ придёт отдельным
-    сообщением (см. `_screen_version` в `show_answer`), если остался — ляжет
-    в тот же экран.
+    Экраны ученика редактируют одно сообщение и помнят `_last_message_id`,
+    поэтому «день → урок → ответ» должны идти в порядке нажатий, хотя разные
+    чаты не ждут друг друга. Долгая работа — ответ ИИ и замечание к нему —
+    очередь не занимает: пока модель думает, ученик может листать дни и
+    задания. Если он ушёл, ответ придёт отдельным сообщением (см.
+    `_screen_version`), если остался — ляжет в тот же экран.
     """
 
     async def __call__(self, handler, event, data):
         chat_id = _event_chat_id(event)
         if chat_id is None:
             return await handler(event, data)
-        if isinstance(event, CallbackQuery) and event.data.startswith("ai:"):
+        if await _slow_work(event, data):
             return await handler(event, data)
         async with _chat_lock(chat_id):
             return await handler(event, data)
 
 
+async def _slow_work(event, data) -> bool:
+    """Обработчик сам управляет очередью чата: она его не держит."""
+    if isinstance(event, CallbackQuery):
+        callback_data = event.data or ""
+        if callback_data.startswith("ai:"):
+            return True
+        return (callback_data.startswith("fix:")
+                and callback_data.rsplit(":", 1)[-1] in UNLOCKED_FIX_ACTIONS)
+    if isinstance(event, Message):
+        state = data.get("state")
+        return (state is not None
+                and await state.get_state() == FixFlow.waiting_comment.state)
+    return False
+
+
+class FixPromptMiddleware(BaseMiddleware):
+    """Любая кнопка, кроме экранов правки, снимает ожидание замечания.
+
+    Иначе нажатие «день» во время ввода оставляло бы состояние, и следующее
+    сообщение ученика стало бы замечанием к давно закрытому ответу.
+    """
+
+    async def __call__(self, handler, event, data):
+        state = data.get("state")
+        if state is not None and not (event.data or "").startswith("fix:"):
+            await state.clear()
+        return await handler(event, data)
+
+
 dp.message.outer_middleware(ChatOrderMiddleware())
 dp.callback_query.outer_middleware(ChatOrderMiddleware())
+dp.callback_query.outer_middleware(FixPromptMiddleware())
 
 # Отказы Telegram, которые не означают поломки бота: кнопку нажали, пока бот
 # перезапускался или висел на медленном зеркале, и апдейт пришёл с опозданием.
@@ -656,16 +718,150 @@ def generate_InlineKeyboardMarkup_for_page(year, week, day, subject_id, task_id,
         inline_keyboard=lst)
 
 
-def generate_InlineKeyboardMarkup_for_answer(year, week, day, subject_id, task_id):
-    lst = []
-    lst.append(
+def _fix_data(year, week, day, subject_id, task_id, revision_id, action):
+    """Callback правки ответа: revision_id 0 — правим базовый ответ."""
+    return (f"fix:{year}:{week}:{day}:{subject_id}:{task_id}:"
+            f"{revision_id}:{action}")
+
+
+def _hist_data(year, week, day, subject_id, task_id, revision_id):
+    """Callback истории правок: revision_id — что сейчас на экране."""
+    return f"hist:{year}:{week}:{day}:{subject_id}:{task_id}:{revision_id}"
+
+
+def _fix_label(comment: str, limit: int = 40) -> str:
+    """Подпись правки: пресет по имени, своё замечание — в кавычках."""
+    for action, name in FIX_PRESET_NAMES.items():
+        if promts.SOLVE_FEEDBACK_PRESETS.get(action) == comment:
+            return name
+    return f"«{shorten_button_text(comment, limit)}»"
+
+
+def _short_moment(moment: datetime) -> str:
+    """Время правки в поясе процесса: «13.12 14:35»."""
+    local = moment.astimezone()
+    return f"{local.day:02d}.{local.month:02d} {local.hour:02d}:{local.minute:02d}"
+
+
+def fix_history_screen(year, week, day, subject_id, task_id, shown_id,
+                       revisions, base):
+    """Список правок задания: что просили, когда и чем кончилось."""
+    def button(text, revision_id):
+        return InlineKeyboardButton(
+            text=text,
+            callback_data=_fix_data(year, week, day, subject_id, task_id,
+                                    revision_id, "cancel"))
+
+    # В БД правки лежат от новых к старым, в списке — в порядке, как их делали.
+    history = list(reversed(revisions))
+    truncated = len(history) > FIX_HISTORY_LIMIT
+    if truncated:
+        history = history[-FIX_HISTORY_LIMIT:]
+
+    lines = ["🕘 Мои правки", ""]
+    if base and not shown_id:
+        lines.append("Сейчас открыт исходный ответ.")
+    for number, revision in enumerate(history, start=1):
+        line = (f"{number}. {_short_moment(revision.created_at)} — "
+                f"{_fix_label(revision.comment, 60)}")
+        if revision.answer is None:
+            line += " — без новой версии"
+        if revision.id == shown_id:
+            line += " · сейчас"
+        lines.append(line)
+    if not history:
+        lines.append("Правок пока нет.")
+    if truncated:
+        lines.append(f"(показаны последние {FIX_HISTORY_LIMIT})")
+
+    rows = []
+    if base:
+        rows.append([button("Исходный ответ", 0)])
+    for number, revision in enumerate(history, start=1):
+        if revision.answer is None:
+            continue
+        label = f"{number}. {_fix_label(revision.comment)}"
+        rows.append([button(shorten_button_text(label, 32), revision.id)])
+    rows.append([button("<---", shown_id)])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def fix_menu_screen(year, week, day, subject_id, task_id, revision_id):
+    """Экран «Что поправить»: частые замечания и своё."""
+    def button(text, action):
+        return InlineKeyboardButton(
+            text=text,
+            callback_data=_fix_data(year, week, day, subject_id, task_id,
+                                    revision_id, action))
+
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [button("Сократить", "short"), button("Подробнее", "detail")],
+        [button("Объяснить другими словами", "reword")],
+        [button("Написать, что изменить", "own")],
+        [button("<---", "cancel")],
+    ])
+    return "Что изменить в ответе?", markup
+
+
+def fix_limit_screen(year, week, day, subject_id, task_id, revision_id):
+    """Исчерпанный лимит: меню не открываем, но к ответу вернуться можно."""
+    return ("Лимит правок для этого задания исчерпан. Попробуй позже.",
+            InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                text="<---",
+                callback_data=_fix_data(year, week, day, subject_id, task_id,
+                                        revision_id, "cancel"))]]))
+
+
+def fix_failure_screen(year, week, day, subject_id, task_id, revision_id,
+                       answer, previous_answer):
+    """Для новой версии экран ошибки не нужен. Иначе объясняем результат."""
+    if _is_feedback_rejected(answer):
+        logger.info("задача %d: модель отклонила замечание", task_id)
+        note = ("ИИ отказался изменить ответ по этому запросу.\n\n"
+                "Попробуй указать конкретную ошибку или попроси объяснить шаг решения.")
+    elif not answer.strip():
+        note = "Не удалось получить ответ от ИИ. Попробуй ещё раз позже."
+    elif answer.split() == previous_answer.split():
+        logger.info("задача %d: модель вернула прежний ответ", task_id)
+        note = "ИИ вернул тот же текст. Уточни, что именно нужно изменить."
+    else:
+        return None
+
+    def button(text, action):
+        return InlineKeyboardButton(
+            text=text,
+            callback_data=_fix_data(year, week, day, subject_id, task_id,
+                                    revision_id, action))
+
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [button("Изменить запрос", "menu")],
+        [button("<---", "cancel")],
+    ])
+    return note, markup
+
+
+def generate_InlineKeyboardMarkup_for_answer(year, week, day, subject_id, task_id,
+                                             revision_id=0):
+    lst = [
+        [
+            InlineKeyboardButton(
+                text="✏️ Изменить ответ",
+                callback_data=_fix_data(year, week, day, subject_id, task_id,
+                                        revision_id, "menu")
+            ),
+            InlineKeyboardButton(
+                text="🕘 Мои правки",
+                callback_data=_hist_data(year, week, day, subject_id, task_id,
+                                         revision_id)
+            ),
+        ],
         [
             InlineKeyboardButton(
                 text="<---",
                 callback_data=f"task:{year}:{week}:{day}:{subject_id}:{task_id}"
-            )
-        ]
-    )
+            ),
+        ],
+    ]
     return InlineKeyboardMarkup(
         inline_keyboard=lst)
 
@@ -683,6 +879,13 @@ async def _tg_delete(message: Message) -> None:
     except TelegramBadRequest as error:
         if not any(text in str(error) for text in DELETE_IGNORED_ERRORS):
             raise
+
+
+async def _tg_reply(message: Message, text: str, **kwargs) -> Message:
+    """Короткий ответ с повтором при обрыве сети (как у экранов)."""
+    sent = await _tg_request(lambda: message.answer(text, **kwargs), "ответ")
+    _remember(sent)
+    return sent
 
 
 async def _show_text(message: Message, text: str, markup=None,
@@ -774,6 +977,94 @@ async def _deliver_answer(message: Message, chat_id: int, screen: int,
     return sent
 
 
+async def _render_answer(message: Message, chat_id: int, screen: int, *,
+                         year: int, week: int, day: int, subject_id: int,
+                         task_id: int, revision_id: int, text: str) -> None:
+    """Рисует ответ с заголовком и кнопками, разбивая его на части."""
+    day_date = date.fromisocalendar(year, week, day)
+    header = (f"{day_date.day} {int_to_month[day_date.month]} "
+              f"{int_to_weekday[day]} {subject_name(subject_id)}\n\n")
+    chunks = split_html_message(header + text)
+    keyboard = generate_InlineKeyboardMarkup_for_answer(
+        year, week, day, subject_id, task_id, revision_id)
+    # Первую часть показываем в том же сообщении, остальные — новыми:
+    # длинный ответ в одно сообщение Telegram не влезает.
+    async with _chat_lock(chat_id):
+        sent = await _deliver_answer(
+            message, chat_id, screen, chunks[0],
+            keyboard if len(chunks) == 1 else None, rendered=True)
+        rest = chunks[1:]
+        for number, chunk in enumerate(rest):
+            last = number == len(rest) - 1
+            sent = await _tg_request(
+                lambda chunk=chunk, last=last: sent.answer(
+                    chunk, reply_markup=keyboard if last else None,
+                    parse_mode="HTML"),
+                "ответ")
+            _remember(sent)
+
+
+def _is_feedback_rejected(answer: str) -> bool:
+    """Модель вернула маркер отказа вместо правки (см. SOLVE_FEEDBACK_BLOCK)."""
+    first_line = answer.strip().strip("`").strip().split("\n", 1)[0]
+    first_line = first_line.strip(' \t\r*_`"«».').upper()
+    return first_line == promts.FEEDBACK_REJECTED
+
+
+async def _run_answer(message: Message, chat_id: int, screen: int, *,
+                      year: int, week: int, day: int, subject_id: int,
+                      task_id: int, revision_id: int, is_retell: bool,
+                      feedback: str | None = None,
+                      previous_answer: str | None = None,
+                      revision=None) -> None:
+    """Показывает ответ или отдельное сообщение о причине неудачи.
+
+    `revision` — строка попытки правки: её закрывает этот же вызов, поэтому
+    неудачная попытка остаётся в таблице с пустым ответом (лимит её считает).
+    """
+    try:
+        answer = await solve_task(
+            task_id, feedback=feedback, previous_answer=previous_answer,
+            revision_id=revision_id or None)
+    except ModelRefusal:
+        answer = promts.FEEDBACK_REJECTED if revision is not None else ""
+    except Exception:
+        # Обрыв сети, лимит токенов, кривой ответ модели: без перехвата
+        # экран навсегда остаётся с «Решаю задание…».
+        logger.exception("задание %d: решить не удалось", task_id)
+        answer = ""
+
+    if revision is not None:
+        failure = fix_failure_screen(
+            year, week, day, subject_id, task_id, revision_id,
+            answer, previous_answer or "")
+        if failure:
+            # Попытка уже записана с answer=NULL и учитывается в лимите.
+            text, markup = failure
+            async with _chat_lock(chat_id):
+                await _deliver_answer(message, chat_id, screen, text, markup)
+            return
+        async with SessionLocal() as session:
+            await finish_solution_revision(session, revision.id, answer)
+
+    if answer.strip():
+        await _render_answer(
+            message, chat_id, screen, year=year, week=week, day=day,
+            subject_id=subject_id, task_id=task_id,
+            revision_id=revision.id if revision else revision_id, text=answer)
+        return
+
+    if is_retell:
+        note = "Не получилось подготовить пересказ. Попробуй ещё раз."
+    else:
+        note = "Не получилось решить задание. Попробуй ещё раз."
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="<---",
+        callback_data=f"task:{year}:{week}:{day}:{subject_id}:{task_id}")]])
+    async with _chat_lock(chat_id):
+        await _deliver_answer(message, chat_id, screen, note, keyboard)
+
+
 def week_screen(year: int, week: int) -> tuple[str, InlineKeyboardMarkup]:
     return (get_first_last_weekdays(year, week),
             generate_InlineKeyboardMarkup_for_week(year, week))
@@ -849,7 +1140,8 @@ async def _selection_ready(session, user) -> bool:
 
 
 @dp.message(Command("start"))
-async def start(message: Message):
+async def start(message: Message, state: FSMContext):
+    await state.clear()
     async with SessionLocal() as session:
         user = await get_or_create_user(session, message.from_user.id)
         if await _selection_ready(session, user):
@@ -858,12 +1150,13 @@ async def start(message: Message):
         else:
             text, markup = await _groups_screen(
                 session, message.from_user.id)
-    sent = await message.answer(to_html(text), reply_markup=markup, parse_mode="HTML")
-    _remember(sent)
+    await _tg_reply(message, to_html(text), reply_markup=markup,
+                    parse_mode="HTML")
 
 
 @dp.message(Command("settings"))
-async def settings_command(message: Message):
+async def settings_command(message: Message, state: FSMContext):
+    await state.clear()
     async with SessionLocal() as session:
         text, markup = await _groups_screen(session, message.from_user.id)
     await _show_text(message, text, markup)
@@ -977,10 +1270,13 @@ async def read_file(callback: CallbackQuery):
     file_path = (get_attachment_path(int(file_id))
                  if homework_file is not None else None)
     if file_path is None:
-        sent = await callback.message.answer("Файл не найден.")
+        await _tg_reply(callback.message, "Файл не найден.")
     else:
-        sent = await callback.message.answer_document(FSInputFile(str(file_path)))
-    _remember(sent)
+        sent = await _tg_request(
+            lambda: callback.message.answer_document(
+                FSInputFile(str(file_path))),
+            "файл")
+        _remember(sent)
 
 
 @dp.callback_query(F.data.startswith("lesson:"))
@@ -1033,7 +1329,7 @@ async def show_task(callback: CallbackQuery):
         if task is None:
             # Раньше это было всплывающим окном, но нажатие уже подтверждено
             # на входе в обработчик — второе окно Telegram отклонит.
-            await callback.message.answer("Задание не найдено.")
+            await _tg_reply(callback.message, "Задание не найдено.")
             return
         homework = await get_homework(session, task.homework_id)
         textbook_path = await get_homework_textbook_path(
@@ -1071,18 +1367,20 @@ async def show_page(callback: CallbackQuery):
         group_ids = await _group_ids(session, callback.from_user.id)
         task = await get_homework_task_for_groups(session, task_id, group_ids)
     if task is None:
-        await callback.message.answer("Задание не найдено.")
+        await _tg_reply(callback.message, "Задание не найдено.")
         return
     pdf_path, textbook_path, task_pages, total, task_status = await _task_book(
         task_id, group_ids)
     if not task_pages or not total:
-        await callback.message.answer("У этого задания нет страниц учебника")
+        await _tg_reply(callback.message,
+                        "У этого задания нет страниц учебника")
         return
 
     page = max(1, min(page, total))
     image = get_textbook_pages(pdf_path, [page], display=True).get(page)
     if image is None:
-        await callback.message.answer("Не удалось отрисовать страницу")
+        await _tg_reply(callback.message,
+                        "Не удалось отрисовать страницу")
         return
 
     # Нумерация в подписи — как напечатано на скане, а не PDF-страница.
@@ -1152,44 +1450,213 @@ async def show_answer(callback: CallbackQuery):
         message = await _show_text(callback.message, progress)
         screen = _screen_version.get(chat_id, 0)
 
-    keyboard = generate_InlineKeyboardMarkup_for_answer(
-        year, week, day, subject_id, task_id)
-    try:
-        answer = await solve_task(task_id)
-    except Exception:
-        # Обрыв сети, лимит токенов, кривой ответ модели: без перехвата
-        # экран навсегда остаётся с «Решаю задание…».
-        logger.exception("задание %d: решить не удалось", task_id)
-        error_text = ("Не получилось подготовить пересказ. Попробуй ещё раз."
-                      if is_retell
-                      else "Не получилось решить задание. Попробуй ещё раз.")
-        async with _chat_lock(chat_id):
-            await _deliver_answer(message, chat_id, screen, error_text, keyboard)
+    await _run_answer(
+        message, chat_id, screen, year=year, week=week, day=day,
+        subject_id=subject_id, task_id=task_id, revision_id=0,
+        is_retell=is_retell)
+
+
+async def _task_for_user(session, tg_id: int, task_id: int):
+    """Задача из эффективных групп ученика и в решаемом статусе."""
+    user = await get_or_create_user(session, tg_id)
+    group_ids = await get_effective_group_ids(session, user.id)
+    task = await get_homework_task_for_groups(session, task_id, group_ids)
+    if task is None or task.status not in (TaskStatus.READY, TaskStatus.RETELL):
+        return None
+    return task
+
+
+async def _fix_context(tg_id: int, task_id: int, revision_id: int):
+    """Задача и ответ, который сейчас на экране: (задача, текст) или None.
+
+    Править можно только решаемую задачу из доступных ученику групп, а
+    правку — только свою и к этой задаче.
+    """
+    async with SessionLocal() as session:
+        task = await _task_for_user(session, tg_id, task_id)
+        if task is None:
+            return None
+        if revision_id == 0:
+            return task, task.solution or ""
+        revision = await get_solution_revision(
+            session, revision_id, tg_id, task_id)
+        if revision is None:
+            return None
+        return task, revision.answer or ""
+
+
+async def _revisions_left(session, tg_id: int, task_id: int) -> int:
+    used = await count_solution_revisions(
+        session, tg_id, task_id, datetime.now(timezone.utc) - FIX_WINDOW)
+    return FIX_LIMIT - used
+
+
+async def _run_revision(message: Message, chat_id: int, tg_id: int, *,
+                        year: int, week: int, day: int, subject_id: int,
+                        task_id: int, revision_id: int, is_retell: bool,
+                        previous_answer: str, comment: str) -> None:
+    """Перерешение по замечанию: попытка в таблице → прогресс → ИИ → экран."""
+    async with SessionLocal() as session:
+        revision = await start_solution_revision(
+            session, task_id, tg_id, comment)
+    async with _chat_lock(chat_id):
+        progress = await _show_text(
+            message, "Готовлю пересказ…" if is_retell else "Решаю задание…")
+        screen = _screen_version.get(chat_id, 0)
+    await _run_answer(
+        progress, chat_id, screen, year=year, week=week, day=day,
+        subject_id=subject_id, task_id=task_id, revision_id=revision_id,
+        is_retell=is_retell, feedback=comment, previous_answer=previous_answer,
+        revision=revision)
+
+
+@dp.callback_query(F.data.startswith("fix:"))
+async def fix_answer(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    _, year, week, day, subject_id, task_id, revision_id, action = (
+        callback.data.split(":"))
+    year = int(year)
+    week = int(week)
+    day = int(day)
+    subject_id = int(subject_id)
+    task_id = int(task_id)
+    revision_id = int(revision_id)
+    chat_id = callback.message.chat.id
+    tg_id = callback.from_user.id
+    # Экран правки закрывает ввод замечания: пресет и «своё» уже не ждут текст.
+    await state.clear()
+
+    context = await _fix_context(tg_id, task_id, revision_id)
+    if context is None:
+        await callback.message.answer("Задание не найдено.")
+        return
+    task, previous_answer = context
+    if not previous_answer:
+        await callback.message.answer("Ответа к этому заданию больше нет.")
         return
 
-    if not answer.strip():
-        answer = ("Не удалось подготовить пересказ." if is_retell
-                  else "Не удалось решить задание.")
+    if action == "cancel":
+        # Возврат к ответу без ИИ: экран правки заменяется прежним ответом.
+        await _render_answer(
+            callback.message, chat_id, _screen_version.get(chat_id, 0),
+            year=year, week=week, day=day, subject_id=subject_id,
+            task_id=task_id, revision_id=revision_id, text=previous_answer)
+        return
 
-    day_date = date.fromisocalendar(year, week, day)
-    header = f"{day_date.day} {int_to_month[day_date.month]} {int_to_weekday[day]} {subject_name(subject_id)}\n\n"
+    async with SessionLocal() as session:
+        left = await _revisions_left(session, tg_id, task_id)
+    if left <= 0:
+        logger.info("задача %d: правки исчерпаны за сутки", task_id)
+        text, markup = fix_limit_screen(
+            year, week, day, subject_id, task_id, revision_id)
+        await _show_text(callback.message, text, markup)
+        return
 
-    chunks = split_html_message(header + answer)
-    # Первую часть показываем в том же сообщении, остальные — новыми:
-    # длинный ответ в одно сообщение Telegram не влезает.
-    async with _chat_lock(chat_id):
-        message = await _deliver_answer(
-            message, chat_id, screen, chunks[0],
-            keyboard if len(chunks) == 1 else None, rendered=True)
-        rest = chunks[1:]
-        for number, chunk in enumerate(rest):
-            last = number == len(rest) - 1
-            message = await _tg_request(
-                lambda chunk=chunk, last=last: message.answer(
-                    chunk, reply_markup=keyboard if last else None,
-                    parse_mode="HTML"),
-                "ответ")
-            _remember(message)
+    if action == "menu":
+        text, markup = fix_menu_screen(
+            year, week, day, subject_id, task_id, revision_id)
+        await _show_text(callback.message, text, markup)
+        return
+
+    if action == "own":
+        await state.set_state(FixFlow.waiting_comment)
+        await state.update_data(
+            year=year, week=week, day=day, subject_id=subject_id,
+            task_id=task_id, revision_id=revision_id)
+        markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text="Отмена",
+            callback_data=_fix_data(year, week, day, subject_id, task_id,
+                                    revision_id, "cancel"))]])
+        await _show_text(
+            callback.message,
+            "Напиши одним сообщением, что изменить в ответе "
+            f"(до {FIX_COMMENT_LIMIT} символов).", markup)
+        return
+
+    comment = promts.SOLVE_FEEDBACK_PRESETS.get(action)
+    if comment is None:
+        return
+    await _run_revision(
+        callback.message, chat_id, tg_id, year=year, week=week, day=day,
+        subject_id=subject_id, task_id=task_id, revision_id=revision_id,
+        is_retell=task.status == TaskStatus.RETELL,
+        previous_answer=previous_answer, comment=comment)
+
+
+@dp.message(FixFlow.waiting_comment)
+async def apply_fix_comment(message: Message, state: FSMContext):
+    data = await state.get_data()
+    text = (message.text or "").strip()
+    if not text or text.startswith("/"):
+        # Не текст (фото, стикер) или чужая команда: замечанием это не считаем.
+        await message.answer("Пришли замечание текстом или нажми «Отмена».")
+        return
+    if len(text) > FIX_COMMENT_LIMIT:
+        await message.answer(
+            f"Замечание длиннее {FIX_COMMENT_LIMIT} символов — сократи.")
+        return
+    await state.clear()
+    try:
+        year, week, day, subject_id, task_id, revision_id = (
+            int(data["year"]), int(data["week"]), int(data["day"]),
+            int(data["subject_id"]), int(data["task_id"]),
+            int(data["revision_id"]))
+    except (KeyError, TypeError, ValueError):
+        await message.answer(
+            "Не понял, к какому ответу замечание. Открой задание заново.")
+        return
+
+    tg_id = message.from_user.id
+    chat_id = message.chat.id
+    context = await _fix_context(tg_id, task_id, revision_id)
+    if context is None:
+        await message.answer("Задание не найдено.")
+        return
+    task, previous_answer = context
+    if not previous_answer:
+        await message.answer("Ответа к этому заданию больше нет.")
+        return
+    async with SessionLocal() as session:
+        left = await _revisions_left(session, tg_id, task_id)
+    if left <= 0:
+        logger.info("задача %d: правки исчерпаны за сутки", task_id)
+        notice, markup = fix_limit_screen(
+            year, week, day, subject_id, task_id, revision_id)
+        await message.answer(notice, reply_markup=markup)
+        return
+
+    await _run_revision(
+        message, chat_id, tg_id, year=year, week=week, day=day,
+        subject_id=subject_id, task_id=task_id, revision_id=revision_id,
+        is_retell=task.status == TaskStatus.RETELL,
+        previous_answer=previous_answer, comment=text)
+
+
+@dp.callback_query(F.data.startswith("hist:"))
+async def fix_history(callback: CallbackQuery):
+    await callback.answer()
+    _, year, week, day, subject_id, task_id, revision_id = callback.data.split(
+        ":")
+    year = int(year)
+    week = int(week)
+    day = int(day)
+    subject_id = int(subject_id)
+    task_id = int(task_id)
+    revision_id = int(revision_id)
+    tg_id = callback.from_user.id
+
+    async with SessionLocal() as session:
+        task = await _task_for_user(session, tg_id, task_id)
+        if task is None:
+            await callback.message.answer("Задание не найдено.")
+            return
+        revisions = await get_solution_revisions(
+            session, tg_id, task_id, FIX_HISTORY_LIMIT + 1)
+        base = task.solution or ""
+
+    text, markup = fix_history_screen(
+        year, week, day, subject_id, task_id, revision_id, revisions, base)
+    await _show_text(callback.message, text, markup)
 
 
 START_RETRY_PAUSE = 2

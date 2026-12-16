@@ -181,12 +181,18 @@ _TARGET_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+# «№858 (1 столбик)», «№809(4-6)», «№796 задания 4-6», «22 (a)» — уточнение
+# пункта, а не часть номера: в индексе задания записаны без него.
+_TARGET_TAIL_RE = re.compile(
+    r"(?:\s*\([^)]*\)|\s+(?:задани[ея]|пункт\w*|номера?)\b.*)\s*$")
+
 
 def normalize_target(value: str) -> str:
     """Приводит элемент задания к сравниваемому виду.
 
-    Строчные, без «№»/«#» и без слов-префиксов: «Упражнение 22» и «22»
-    должны сравниваться одинаково, иначе индекс не находит страницы.
+    Строчные, без «№»/«#», без слов-префиксов и без уточнения пункта в конце:
+    «Упражнение 22» и «22», «858 (1 столбик)» и «858» должны сравниваться
+    одинаково, иначе индекс не находит страницы.
     """
     text = " ".join(str(value).strip().lower().split())
     while text[:1] in ("№", "#"):
@@ -194,7 +200,8 @@ def normalize_target(value: str) -> str:
     text = _TARGET_PREFIX_RE.sub("", text).strip()
     while text[:1] in ("№", "#"):
         text = text[1:].lstrip()
-    return text
+    stripped = _TARGET_TAIL_RE.sub("", text).strip()
+    return stripped or text
 
 
 def load_exercises(textbook_path: str) -> dict | None:
