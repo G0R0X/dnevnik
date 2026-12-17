@@ -13,57 +13,23 @@ import asyncio
 import html
 import logging
 import re
-import socket
 import uuid
-from aiohttp import ClientTimeout
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Update, ErrorEvent, Message, InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery, FSInputFile, BufferedInputFile, InputMediaPhoto, BotCommand
-from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.exceptions import (TelegramBadRequest, TelegramNetworkError,
+                                TelegramRetryAfter, TelegramServerError)
+from aiogram.utils.backoff import BackoffConfig
+from tg.session import BotSession
+from tg.transport import POLLING_TIMEOUT, acknowledge
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.filters import Command
-from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.client.telegram import TelegramAPIServer
-from aiogram.methods.base import TelegramMethod, TelegramType
 from dotenv import load_dotenv
 import os
 from logging_setup import bind_user, reset_user, setup_logging
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_API_KEY")
-# Прокси для Bot API: нужен там, где telegram недоступен напрямую — в РФ
-# провайдеры режут 149.154.160.0/20 и 91.108.4.0/22. Пусто — работаем без прокси.
-BOT_PROXY = os.getenv("BOT_PROXY") or None
-# Адрес Bot API, если api.telegram.org недоступен вообще (не только по TCP):
-# запросы идут на зеркало, а оно уже ходит в Telegram. Годится Cloudflare Worker
-# и любой другой реверс-прокси. Пусто — стандартный api.telegram.org.
-BOT_API_BASE = os.getenv("BOT_API_BASE") or None
-
-# Таймауты запроса к Telegram. Общий — как DEFAULT_TIMEOUT в aiogram, а вот
-# sock_connect важен отдельно: по умолчанию его нет, и неудачный коннект висит
-# до системного таймаута ОС (~21 с на Windows), потому что SYN просто дропается.
-# Общий таймаут короче 40 с намеренно: на душащем зеркале запрос либо успевает
-# за пару секунд, либо висит до обрыва, и ждать сорок секунд дороже, чем
-# повторить его заново (см. `_tg_request`).
-REQUEST_TIMEOUT = 30
-CONNECT_TIMEOUT = 10
-
-# Сколько живёт простаивающее соединение в пуле и через сколько молчания его
-# пингуем. aiohttp по умолчанию закрывает соединение через 15 с, а решение
-# задачи идёт дольше — единственное рабочее соединение умирало, и ответ уходил
-# по новому, которое провайдер режет.
-KEEPALIVE_TIMEOUT = 300
-KEEPALIVE_IDLE = 20
-
-# Апдейты обрабатываются параллельно, а соединений к Telegram держим три
-# (см. BotSession): long polling занимает одно, ответы идут по остальным и
-# не ждут, пока опрос отпустит соединение. Меньше — отправка ждёт освобождения
-# и на Windows висит до таймаута; десятками — лишние коннекты на этой сети
-# дороги. Long polling короткий (2 с): каждый его цикл — запрос через зеркало
-# Bot API (~43 тыс. в сутки), а длиннее он ничего не ускоряет.
-POLLING_TIMEOUT = 2
-# Сколько апдейтов обрабатываем одновременно: очередь из сотни задач держала бы
-# память и соединение без пользы.
 TASKS_CONCURRENCY_LIMIT = 20
 
 # Правки ответа: сколько раз за сутки можно перерешать одну задачу и сколько
@@ -92,112 +58,8 @@ class FixFlow(StatesGroup):
     waiting_comment = State()
 
 
-class BotSession(AiohttpSession):
-    """Сессия к Telegram: IPv4, прокси из `BOT_PROXY` и быстрый обрыв коннекта.
-
-    На Windows у api.telegram.org бывает недоступен IPv6-адрес, и соединение
-    висит до таймаута: старт падает с OSError 121 «Превышен таймаут семафора».
-    Явный family=AF_INET убирает гонку адресов (happy eyeballs).
-
-    Отдельно ограничен sock_connect: там, где провайдер режет Telegram по IP,
-    попытка соединения должна падать за CONNECT_TIMEOUT, а не ждать ОС.
-    Иначе проверка доступности занимает полминуты вместо пяти секунд.
-
-    Если прямой доступ к api.telegram.org закрыт, адрес подменяется через
-    `BOT_API_BASE` — тогда хостом в запросах становится зеркало.
-    """
-
-    def __init__(self) -> None:
-        kwargs: dict = {}
-        if BOT_API_BASE:
-            kwargs["api"] = TelegramAPIServer.from_base(BOT_API_BASE)
-        super().__init__(proxy=BOT_PROXY, timeout=REQUEST_TIMEOUT, **kwargs)
-        self._connector_init["family"] = socket.AF_INET
-        self._connector_init["keepalive_timeout"] = KEEPALIVE_TIMEOUT
-        # Сколько соединений держать к Telegram. Одно оставлять нельзя: пока
-        # getUpdates висит на нём, отправка ответа ждёт освобождения, а коннектор
-        # отдаёт соединение снова опросу — на Windows ожидание тянется до
-        # таймаута (проверка на локальном макете Bot API: limit=1 — отправки по
-        # 30 с, limit=2 — 0.06 с). На такой сети работает уже открытое
-        # соединение, а новые почти не устанавливаются, поэтому лишние держим
-        # запасными, но не десятками.
-        self._connector_init["limit"] = 3
-        self._connector_init["limit_per_host"] = 3
-        self._in_flight = 0
-        self._last_request_at = 0.0
-
-    async def make_request(
-        self,
-        bot: Bot,
-        method: TelegramMethod[TelegramType],
-        timeout: int | None = None,
-    ) -> TelegramType:
-        """Ограничивает установку соединения, а не только запрос целиком.
-
-        aiogram передаёт сюда число (для getUpdates — свой длинный таймаут),
-        а aiohttp нужен ClientTimeout, чтобы задать sock_connect отдельно.
-        """
-        self._in_flight += 1
-        try:
-            return await super().make_request(
-                bot,
-                method,
-                timeout=ClientTimeout(
-                    total=timeout or self.timeout, sock_connect=CONNECT_TIMEOUT),
-            )
-        finally:
-            self._in_flight -= 1
-            self._last_request_at = asyncio.get_running_loop().time()
-
-    async def keep_alive(self, bot: Bot) -> None:
-        """Пингует Telegram, пока бот занят своими делами — например, решает.
-
-        Long polling само держит одно из соединений занятым, но между его
-        циклами бывают паузы (backoff после обрыва, старт), а сервер закрывает
-        то соединение, которое молчит. Пинг идёт по тому же соединению из пула,
-        поэтому коннекта не требует, и держит его живым.
-        """
-        while True:
-            await asyncio.sleep(KEEPALIVE_IDLE / 2)
-            idle = asyncio.get_running_loop().time() - self._last_request_at
-            # Пока идёт long polling, соединение занято и так: пинг не нужен,
-            # а лишний коннект только помешал бы.
-            if self._in_flight or idle < KEEPALIVE_IDLE:
-                continue
-            try:
-                await bot.get_me()
-                logger.debug("keep-alive: соединение живо")
-            except TelegramNetworkError as error:
-                logger.debug("keep-alive не прошёл: %s", error)
-
-
 bot = Bot(BOT_TOKEN, session=BotSession())
-
 logger = logging.getLogger(__name__)
-
-# Сколько раз повторяем запрос к Telegram, если сеть не ответила. Провайдер
-# душит часть адресов Cloudflare, через которые идёт зеркало Bot API: отдельные
-# запросы висят 20–40 с и обрываются. Без повтора один такой обрыв оставляет
-# экран недорисованным (и «часики» на кнопке), поэтому одну попытку повторяем.
-TG_ATTEMPTS = 2
-TG_RETRY_PAUSE = 1.0
-
-
-async def _tg_request(call, what: str):
-    """Повторяет обращение к Telegram при сетевой ошибке.
-
-    `call` — функция без аргументов, возвращающая корутину: готовую корутину
-    повторно запустить нельзя, а каждый вызов создаёт новую.
-    """
-    for attempt in range(1, TG_ATTEMPTS + 1):
-        try:
-            return await call()
-        except TelegramNetworkError as error:
-            if attempt == TG_ATTEMPTS:
-                raise
-            logger.warning("%s: сеть не ответила (%s), повтор %d из %d",
-                           what, error, attempt + 1, TG_ATTEMPTS)
-            await asyncio.sleep(TG_RETRY_PAUSE)
 
 
 def _update_kind(update: Update) -> str:
@@ -276,7 +138,14 @@ class ChatOrderMiddleware(BaseMiddleware):
     `_screen_version`), если остался — ляжет в тот же экран.
     """
 
+    def __init__(self):
+        self.pending = set()
+
     async def __call__(self, handler, event, data):
+        if isinstance(event, CallbackQuery):
+            task = asyncio.create_task(acknowledge(event))
+            self.pending.add(task)
+            task.add_done_callback(self.pending.discard)
         chat_id = _event_chat_id(event)
         if chat_id is None:
             return await handler(event, data)
@@ -875,15 +744,14 @@ async def _tg_delete(message: Message) -> None:
     случилось: новый экран всё равно отправится.
     """
     try:
-        await _tg_request(lambda: message.delete(), "удаление экрана")
+        await message.delete()
     except TelegramBadRequest as error:
         if not any(text in str(error) for text in DELETE_IGNORED_ERRORS):
             raise
 
 
 async def _tg_reply(message: Message, text: str, **kwargs) -> Message:
-    """Короткий ответ с повтором при обрыве сети (как у экранов)."""
-    sent = await _tg_request(lambda: message.answer(text, **kwargs), "ответ")
+    sent = await message.answer(text, **kwargs)
     _remember(sent)
     return sent
 
@@ -906,27 +774,20 @@ async def _show_text(message: Message, text: str, markup=None,
         # Команда /settings приходит обычным сообщением ученика: его нельзя
         # редактировать, а после перезапуска бота _last_message_id пуст и
         # _is_last() принял бы чужое сообщение за экран. Отвечаем новым.
-        sent = await _tg_request(
-            lambda: message.answer(text, reply_markup=markup,
-                                   parse_mode="HTML"),
-            "экран")
+        sent = await message.answer(text, reply_markup=markup, parse_mode="HTML")
         _remember(sent)
         return sent
     if _is_last(message) and not (message.photo or message.document or message.video):
         try:
-            await _tg_request(
-                lambda: message.edit_text(
-                    text, reply_markup=markup, parse_mode="HTML"),
-                "экран")
+            await message.edit_text(
+                text, reply_markup=markup, parse_mode="HTML")
         except TelegramBadRequest as error:
             if "message is not modified" not in str(error):
                 raise
         _remember(message)
         return message
     await _tg_delete(message)
-    sent = await _tg_request(
-        lambda: message.answer(text, reply_markup=markup, parse_mode="HTML"),
-        "экран")
+    sent = await message.answer(text, reply_markup=markup, parse_mode="HTML")
     _remember(sent)
     return sent
 
@@ -941,19 +802,15 @@ async def _show_photo(message: Message, image: bytes, filename: str,
     photo = BufferedInputFile(image, filename=filename)
     _bump_screen(message.chat.id)
     if message.photo and _is_last(message):
-        await _tg_request(
-            lambda: message.edit_media(
-                media=InputMediaPhoto(media=photo, caption=caption),
-                reply_markup=markup,
-            ),
-            "страница")
+        await message.edit_media(
+            media=InputMediaPhoto(media=photo, caption=caption),
+            reply_markup=markup,
+        )
         _remember(message)
         return message
     await _tg_delete(message)
-    sent = await _tg_request(
-        lambda: message.answer_photo(
-            photo, caption=caption, reply_markup=markup),
-        "страница")
+    sent = await message.answer_photo(
+        photo, caption=caption, reply_markup=markup)
     _remember(sent)
     return sent
 
@@ -970,9 +827,7 @@ async def _deliver_answer(message: Message, chat_id: int, screen: int,
         return await _show_text(message, text, markup, rendered=rendered)
     if not rendered:
         text = to_html(text)
-    sent = await _tg_request(
-        lambda: message.answer(text, reply_markup=markup, parse_mode="HTML"),
-        "ответ")
+    sent = await message.answer(text, reply_markup=markup, parse_mode="HTML")
     _remember(sent)
     return sent
 
@@ -996,11 +851,9 @@ async def _render_answer(message: Message, chat_id: int, screen: int, *,
         rest = chunks[1:]
         for number, chunk in enumerate(rest):
             last = number == len(rest) - 1
-            sent = await _tg_request(
-                lambda chunk=chunk, last=last: sent.answer(
-                    chunk, reply_markup=keyboard if last else None,
-                    parse_mode="HTML"),
-                "ответ")
+            sent = await sent.answer(
+                chunk, reply_markup=keyboard if last else None,
+                parse_mode="HTML")
             _remember(sent)
 
 
@@ -1164,7 +1017,6 @@ async def settings_command(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data == "settings")
 async def settings(callback: CallbackQuery):
-    await callback.answer()
     async with SessionLocal() as session:
         text, markup = await _groups_screen(
             session, callback.from_user.id)
@@ -1173,7 +1025,6 @@ async def settings(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "class_list")
 async def class_list(callback: CallbackQuery):
-    await callback.answer()
     async with SessionLocal() as session:
         text, markup = class_screen(await get_classes(session))
     await _show_text(callback.message, text, markup)
@@ -1181,7 +1032,6 @@ async def class_list(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("class:"))
 async def choose_class(callback: CallbackQuery):
-    await callback.answer()
     class_id = uuid.UUID(callback.data.split(":", 1)[1])
     async with SessionLocal() as session:
         user = await get_or_create_user(session, callback.from_user.id)
@@ -1192,7 +1042,6 @@ async def choose_class(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("grp:"))
 async def choose_group(callback: CallbackQuery):
-    await callback.answer()
     group_id = uuid.UUID(callback.data.split(":", 1)[1])
     async with SessionLocal() as session:
         user = await get_or_create_user(session, callback.from_user.id)
@@ -1205,14 +1054,11 @@ async def choose_group(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("grp_locked:"))
 async def choose_locked_group(callback: CallbackQuery):
-    # Группу ещё не настроили: нажатие ничего не меняет и ничего не показывает.
-    # Ответить Telegram всё равно надо, иначе на кнопке останутся «часики».
-    await callback.answer()
+    pass
 
 
 @dp.callback_query(F.data == "grp_done")
 async def groups_done(callback: CallbackQuery):
-    await callback.answer()
     async with SessionLocal() as session:
         user = await get_or_create_user(session, callback.from_user.id)
         if await _selection_ready(session, user):
@@ -1229,7 +1075,6 @@ async def week(callback: CallbackQuery):
     # «Часики» закрываем сразу, до отрисовки: на медленной сети запрос
     # с экраном может идти десятки секунд, и тогда Telegram уже не принимает
     # ответ на нажатие — «query is too old».
-    await callback.answer()
     _, year, week = callback.data.split(":")
     year = int(year)
     week = int(week)
@@ -1239,7 +1084,6 @@ async def week(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("day:"))
 async def day(callback: CallbackQuery):
-    await callback.answer()
     _, year, week, day = callback.data.split(":")
     year = int(year)
     week = int(week)
@@ -1261,7 +1105,6 @@ async def day(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("file:"))
 async def read_file(callback: CallbackQuery):
-    await callback.answer()
     _, file_id = callback.data.split(":")
     async with SessionLocal() as session:
         group_ids = await _group_ids(session, callback.from_user.id)
@@ -1272,16 +1115,13 @@ async def read_file(callback: CallbackQuery):
     if file_path is None:
         await _tg_reply(callback.message, "Файл не найден.")
     else:
-        sent = await _tg_request(
-            lambda: callback.message.answer_document(
-                FSInputFile(str(file_path))),
-            "файл")
+        sent = await callback.message.answer_document(
+            FSInputFile(str(file_path)))
         _remember(sent)
 
 
 @dp.callback_query(F.data.startswith("lesson:"))
 async def lesson(callback: CallbackQuery):
-    await callback.answer()
     _, year, week, day, subject_id = callback.data.split(":")
     year = int(year)
     week = int(week)
@@ -1315,7 +1155,6 @@ async def lesson(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("task:"))
 async def show_task(callback: CallbackQuery):
-    await callback.answer()
     _, year, week, day, subject_id, task_id = callback.data.split(":")
     year = int(year)
     week = int(week)
@@ -1354,7 +1193,6 @@ async def show_task(callback: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("pg:"))
 async def show_page(callback: CallbackQuery):
-    await callback.answer()
     _, year, week, day, subject_id, task_id, page = callback.data.split(":")
     year = int(year)
     week = int(week)
@@ -1424,7 +1262,6 @@ async def show_answer(callback: CallbackQuery):
     homework_id = int(homework_id)
     task_id = int(task_id)
 
-    await callback.answer()
     chat_id = callback.message.chat.id
     async with SessionLocal() as session:
         group_ids = await _group_ids(session, callback.from_user.id)
@@ -1512,7 +1349,6 @@ async def _run_revision(message: Message, chat_id: int, tg_id: int, *,
 
 @dp.callback_query(F.data.startswith("fix:"))
 async def fix_answer(callback: CallbackQuery, state: FSMContext):
-    await callback.answer()
     _, year, week, day, subject_id, task_id, revision_id, action = (
         callback.data.split(":"))
     year = int(year)
@@ -1634,7 +1470,6 @@ async def apply_fix_comment(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("hist:"))
 async def fix_history(callback: CallbackQuery):
-    await callback.answer()
     _, year, week, day, subject_id, task_id, revision_id = callback.data.split(
         ":")
     year = int(year)
@@ -1659,64 +1494,34 @@ async def fix_history(callback: CallbackQuery):
     await _show_text(callback.message, text, markup)
 
 
-START_RETRY_PAUSE = 2
-START_LOG_EVERY = 10
-
-
 async def main():
     setup_logging("bot")
-    # Названия предметов кэшируем один раз: экраны рисуются из памяти,
-    # без запроса в БД на каждое нажатие.
     await load_subject_names()
-    try:
-        await _tg_request(
-            lambda: bot.set_my_commands([
+    async with bot.context():
+        try:
+            await bot.set_my_commands([
                 BotCommand(command="start", description="Открыть дневник"),
                 BotCommand(command="settings", description="Изменить класс"),
-            ]),
-            "меню команд")
-    except TelegramNetworkError as error:
-        logger.warning("меню команд не обновлено: %s", error)
-    logger.info("бот запущен")
-    # Ссылку на задачу держим: иначе сборщик мусора может её забрать.
-    keepalive = asyncio.create_task(bot.session.keep_alive(bot))
-    await start_polling()
-    keepalive.cancel()
+            ])
+        except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter):
+            logger.warning("Не удалось обновить меню команд")
 
-
-async def start_polling() -> None:
-    """Запускает polling, дожидаясь доступности Telegram сколько потребуется.
-
-    Отдельная проверка доступности не нужна: первый же bot.me() и есть она.
-    Неудачный коннект обрывается через CONNECT_TIMEOUT, так что попытки идут
-    примерно раз в 7 секунд.
-
-    Апдейты обрабатываются параллельно (`handle_as_tasks=True`): пока один
-    ученик ждёт ИИ, остальные нажатия забираются и обрабатываются. Сеть — три
-    соединения в пуле (`limit=3` в BotSession): long polling занимает одно, а
-    ответы идут по остальным и не ждут, пока опрос его отпустит. Новых
-    коннектов при этом почти не открывается — на этой сети они удаются редко.
-    """
-    attempt = 0
-    while True:
-        attempt += 1
-        try:
-            await dp.start_polling(
-                bot, handle_as_tasks=True,
-                polling_timeout=POLLING_TIMEOUT,
-                tasks_concurrency_limit=TASKS_CONCURRENCY_LIMIT)
-            return
-        except TelegramNetworkError as error:
-            if attempt == 1:
-                logger.warning(
-                    "нет связи с Telegram (%s), жду и пробую снова", error)
-            elif attempt % START_LOG_EVERY == 0:
-                logger.warning(
-                    "связи с Telegram всё ещё нет, попытка %d", attempt)
-            else:
-                logger.debug(
-                    "нет связи с Telegram, попытка %d: %s", attempt, error)
-            await asyncio.sleep(START_RETRY_PAUSE)
+        delay = 1
+        while True:
+            try:
+                await dp.start_polling(
+                    bot, handle_as_tasks=True, close_bot_session=False,
+                    polling_timeout=POLLING_TIMEOUT,
+                    backoff_config=BackoffConfig(min_delay=1, max_delay=30,
+                                                 factor=1.7, jitter=0.1),
+                    tasks_concurrency_limit=TASKS_CONCURRENCY_LIMIT)
+                return
+            except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as error:
+                pause = getattr(error, "retry_after", delay)
+                logger.warning("Запуск polling: %s, повтор через %s с",
+                               type(error).__name__, pause)
+                await asyncio.sleep(pause)
+                delay = min(delay * 2, 30)
 
 
 if __name__ == "__main__":

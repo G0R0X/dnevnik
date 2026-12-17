@@ -60,27 +60,36 @@ class UserFormatter(logging.Formatter):
 
 
 class DispatcherNoiseFilter(logging.Filter):
-    """Глушит повторы сетевых ошибок aiogram.dispatcher.
-    """
-
-    RETRY = "Sleep for"
-    FETCH = "Failed to fetch updates"
-    # При долгом обрыве сети polling перезапускается тысячи раз: за 11 часов
-    # вышло ~7500 попыток. Раньше каждая сотая писалась ERROR — 74 строки,
-    # теперь первая и каждая тысячная (примерно раз в 1.5 часа).
-    KEEP_EVERY = 1000
-
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__()
-        self._failed = 0
+        self.started = None
+        self.failures = 0
+        self.next_report = 0
 
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage()
-        if self.RETRY in message:
+        if message.startswith("Sleep for"):
             return False
-        if self.FETCH in message:
-            self._failed += 1
-            return self._failed == 1 or self._failed % self.KEEP_EVERY == 0
+        if message.startswith("Failed to fetch updates"):
+            self.failures += 1
+            if self.started is None:
+                self.started = record.created
+            elapsed = record.created - self.started
+            if elapsed < self.next_report:
+                return False
+            self.next_report = next((t for t in (60, 300, 1800) if elapsed < t),
+                                    elapsed + 3600)
+            reason = message.partition(" - ")[2].split(":", 1)[0]
+            if reason == "TelegramNetworkError":
+                reason = message.partition("TelegramNetworkError: ")[2]
+                reason = reason.removeprefix("HTTP Client says - ").split(":")[0]
+            record.msg = "Telegram: нет обновлений из-за %s, с первой ошибки %.0f с, попыток %d"
+            record.args = (reason, elapsed, self.failures)
+        elif message.startswith("Connection established") and self.started is not None:
+            record.msg = "Telegram: опрос восстановлен через %.1f с, неудачных попыток %d"
+            record.args = (record.created - self.started, self.failures)
+            self.started = None
+            self.failures = self.next_report = 0
         return True
 
 
