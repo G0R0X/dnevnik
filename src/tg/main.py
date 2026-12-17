@@ -1,12 +1,13 @@
 from db.crud.main import get_solvable_homework_tasks
 from ai.solve import solve_task
 from ai.client import ModelRefusal
-from file_handling.main import BOOKS_DIR, get_attachment_path, get_count_of_pages, get_textbook_pages, pdf_to_printed
+from file_handling.main import BOOKS_DIR, get_attachment_path, pdf_to_printed
 from ai import promts
 from db.crud.main import count_solution_revisions, finish_solution_revision, get_solution_revision, get_solution_revisions, start_solution_revision
 from db.crud.main import get_class, get_class_groups, get_classes, get_effective_group_ids, get_homework, get_homework_file_for_groups, get_homework_for_lesson, get_homework_marks_for_day, get_homework_task_for_groups, get_homework_textbook_path, get_or_create_user, get_schedule_for_day, get_subject_names, get_user_group_ids, selection_ready, set_user_class, toggle_user_group
 from db.session import SessionLocal
 from db.models.homework_tasks import TaskStatus
+from collections import deque
 from datetime import date, datetime, timedelta, timezone
 
 import asyncio
@@ -15,10 +16,12 @@ import logging
 import re
 import uuid
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import Update, ErrorEvent, Message, InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery, FSInputFile, BufferedInputFile, InputMediaPhoto, BotCommand
-from aiogram.exceptions import (TelegramBadRequest, TelegramNetworkError,
+from aiogram.types import Update, ErrorEvent, Message, InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery, BotCommand
+from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramNetworkError,
                                 TelegramRetryAfter, TelegramServerError)
 from aiogram.utils.backoff import BackoffConfig
+from tg.file_cache import file_version, send_attachment
+from tg.pages import page_count, send_page
 from tg.session import BotSession
 from tg.transport import POLLING_TIMEOUT, acknowledge
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
@@ -149,9 +152,13 @@ class ChatOrderMiddleware(BaseMiddleware):
         chat_id = _event_chat_id(event)
         if chat_id is None:
             return await handler(event, data)
+        if _retired(event):
+            return
         if await _slow_work(event, data):
             return await handler(event, data)
         async with _chat_lock(chat_id):
+            if _retired(event):
+                return
             return await handler(event, data)
 
 
@@ -735,19 +742,32 @@ def generate_InlineKeyboardMarkup_for_answer(year, week, day, subject_id, task_i
         inline_keyboard=lst)
 
 
-async def _tg_delete(message: Message) -> None:
-    """Удаляет прежний экран, не падая, если сообщения уже нет.
+_old_screens = deque(maxlen=512)
+_deletions = set()
 
-    Экран заменяется удалением и отправкой, поэтому второй клик по той же
-    кнопке приходит с `callback.message`, который первый клик уже удалил, и
-    Telegram отвечает «message to delete not found». Ничего страшного не
-    случилось: новый экран всё равно отправится.
-    """
+
+def _retired(event):
+    return (isinstance(event, CallbackQuery) and event.message is not None
+            and (event.message.chat.id, event.message.message_id) in _old_screens)
+
+
+def _replace_screen(previous, sent):
+    _remember(sent)
+    _old_screens.append((previous.chat.id, previous.message_id))
+    task = asyncio.create_task(_tg_delete(previous))
+    _deletions.add(task)
+    task.add_done_callback(_deletions.discard)
+
+
+async def _tg_delete(message: Message) -> None:
     try:
         await message.delete()
-    except TelegramBadRequest as error:
+    except TelegramAPIError as error:
+        key = (message.chat.id, message.message_id)
+        if key in _old_screens:
+            _old_screens.remove(key)
         if not any(text in str(error) for text in DELETE_IGNORED_ERRORS):
-            raise
+            logger.warning("Не удалось удалить старый экран: %s", type(error).__name__)
 
 
 async def _tg_reply(message: Message, text: str, **kwargs) -> Message:
@@ -761,7 +781,7 @@ async def _show_text(message: Message, text: str, markup=None,
     """Показывает текстовый экран, возвращает сообщение с экраном.
 
     Telegram не умеет превращать сообщение с фото в текст, поэтому если
-    текущий экран — картинка, её приходится заменить (удалить и отправить).
+    текущий экран — картинка, сначала отправляем текст, затем удаляем фото.
     `rendered=True` — текст уже размечен под parse_mode=HTML.
 
     Если ниже экрана бот уже что-то отправил (файл вложения), экран
@@ -786,32 +806,8 @@ async def _show_text(message: Message, text: str, markup=None,
                 raise
         _remember(message)
         return message
-    await _tg_delete(message)
     sent = await message.answer(text, reply_markup=markup, parse_mode="HTML")
-    _remember(sent)
-    return sent
-
-
-async def _show_photo(message: Message, image: bytes, filename: str,
-                      caption: str, markup=None) -> Message:
-    """Показывает страницу учебника, возвращает сообщение с экраном.
-
-    `edit_media` работает только если в сообщении уже фото и оно последнее.
-    Из текстовой карточки страницу показать можно только заменой сообщения.
-    """
-    photo = BufferedInputFile(image, filename=filename)
-    _bump_screen(message.chat.id)
-    if message.photo and _is_last(message):
-        await message.edit_media(
-            media=InputMediaPhoto(media=photo, caption=caption),
-            reply_markup=markup,
-        )
-        _remember(message)
-        return message
-    await _tg_delete(message)
-    sent = await message.answer_photo(
-        photo, caption=caption, reply_markup=markup)
-    _remember(sent)
+    _replace_screen(message, sent)
     return sent
 
 
@@ -1115,8 +1111,7 @@ async def read_file(callback: CallbackQuery):
     if file_path is None:
         await _tg_reply(callback.message, "Файл не найден.")
     else:
-        sent = await callback.message.answer_document(
-            FSInputFile(str(file_path)))
+        sent = await send_attachment(callback.message, file_path)
         _remember(sent)
 
 
@@ -1207,48 +1202,46 @@ async def show_page(callback: CallbackQuery):
     if task is None:
         await _tg_reply(callback.message, "Задание не найдено.")
         return
-    pdf_path, textbook_path, task_pages, total, task_status = await _task_book(
-        task_id, group_ids)
-    if not task_pages or not total:
-        await _tg_reply(callback.message,
-                        "У этого задания нет страниц учебника")
+    if not task.textbook_pages:
+        await _tg_reply(callback.message, "У этого задания нет страниц учебника.")
         return
 
-    page = max(1, min(page, total))
-    image = get_textbook_pages(pdf_path, [page], display=True).get(page)
-    if image is None:
-        await _tg_reply(callback.message,
-                        "Не удалось отрисовать страницу")
-        return
-
-    # Нумерация в подписи — как напечатано на скане, а не PDF-страница.
-    printed = pdf_to_printed(textbook_path, page)
-    printed_total = pdf_to_printed(textbook_path, total)
-    caption = f"Стр. {printed} из {printed_total}"
-    if page in task_pages:
-        caption += (" · страница параграфа" if task_status == TaskStatus.RETELL
-                    else " · страница задания")
-    keyboard = generate_InlineKeyboardMarkup_for_page(
-        year, week, day, subject_id, task_id, page, total)
-    await _show_photo(callback.message, image, f"page_{page}.jpg", caption, keyboard)
-
-
-async def _task_book(task_id: int, group_ids: list[uuid.UUID]) -> tuple[str | None, str | None, list[int], int, TaskStatus | None]:
-    """Путь к PDF, путь учебника (для печатных номеров), страницы задания, всего страниц, статус."""
     async with SessionLocal() as session:
-        task = await get_homework_task_for_groups(session, task_id, group_ids)
-        if task is None or not task.textbook_pages:
-            return None, None, [], 0, None
-        homework = await get_homework(session, task.homework_id)
         textbook_path = await get_homework_textbook_path(
-            session, homework.id, group_ids)
-        if not textbook_path:
-            return None, None, [], 0, task.status
-        pdf_path = str(BOOKS_DIR / f"{textbook_path.strip('/')}.pdf")
-        if not os.path.exists(pdf_path):
-            return None, None, [], 0, task.status
-        return (pdf_path, textbook_path,
-                list(task.textbook_pages), get_count_of_pages(pdf_path), task.status)
+            session, task.homework_id, group_ids)
+    if not textbook_path:
+        await _tg_reply(callback.message, "Учебник для этого задания не найден.")
+        return
+
+    message = callback.message
+    try:
+        book = file_version(str(BOOKS_DIR / f"{textbook_path.strip('/')}.pdf"))
+        total = page_count(book)
+        page = max(1, min(page, total))
+        printed = pdf_to_printed(textbook_path, page)
+        printed_total = pdf_to_printed(textbook_path, total)
+        caption = f"Стр. {printed} из {printed_total}"
+        if page in task.textbook_pages:
+            caption += (" · страница параграфа" if task.status == TaskStatus.RETELL
+                        else " · страница задания")
+        keyboard = generate_InlineKeyboardMarkup_for_page(
+            year, week, day, subject_id, task_id, page, total)
+        edit = _is_last(message) and bool(message.photo or message.text)
+        sent = await send_page(message, book, page, caption, keyboard, edit)
+    except TelegramAPIError as error:
+        logger.warning("Страница %d: ошибка Telegram %s", page, type(error).__name__)
+        await _tg_reply(message, "Не удалось показать страницу. Попробуй открыть её ещё раз.")
+        return
+    except (OSError, RuntimeError, ValueError, IndexError, KeyError):
+        logger.exception("Не удалось прочитать страницу %d", page)
+        await _tg_reply(message, "Не удалось открыть страницу учебника. Попробуй позже.")
+        return
+
+    _bump_screen(message.chat.id)
+    if edit:
+        _remember(sent)
+    else:
+        _replace_screen(message, sent)
 
 
 @dp.callback_query(F.data.startswith("ai:"))

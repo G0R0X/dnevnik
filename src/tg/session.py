@@ -30,11 +30,14 @@ class BotSession(AiohttpSession):
         return session
 
     async def make_request(self, bot, method, timeout=None):
-        total = request_timeout(method)
-        if timeout is not None:
-            total = min(total, timeout)
-        limits = ClientTimeout(total=total, sock_connect=5)
-        return await request(method, lambda: self._send(bot, method, limits))
+        async def send(retry=False):
+            total = request_timeout(method, retry)
+            if timeout is not None:
+                total = min(total, timeout)
+            limits = ClientTimeout(total=total, sock_connect=5)
+            return await self._send(bot, method, limits)
+
+        return await request(method, send)
 
     async def _send(self, bot, method, limits):
         stats = RequestStats()
