@@ -16,6 +16,7 @@ import logging
 import re
 import uuid
 from aiogram import Bot, Dispatcher, F
+from aiogram.types import InputRichMessage
 from aiogram.types import Update, ErrorEvent, Message, InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery, BotCommand
 from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramNetworkError,
                                 TelegramRetryAfter, TelegramServerError)
@@ -259,9 +260,6 @@ int_to_weekday = {
 # У Telegram лимит 4096 символов на сообщение, оставляем запас.
 MESSAGE_LIMIT = 4000
 
-# Последнее сообщение бота в чате (chat_id -> message_id). Экран должен быть
-# именно им: иначе ниже экрана уже висит отправленный файл, и длинный ответ
-# разрывается — часть 1 в экране сверху, часть 2 под файлом.
 _last_message_id: dict[int, int] = {}
 
 
@@ -278,26 +276,17 @@ def _is_last(message: Message) -> bool:
 
 def split_message(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
     """Режет длинный ответ на сообщения по строкам, не разрывая слова."""
-    chunks: list[str] = []
-    current = ""
-    for line in text.split("\n"):
-        while len(line) > limit:
-            if current:
-                chunks.append(current)
-                current = ""
-            cut = line.rfind(" ", 0, limit)
-            if cut <= 0:
-                cut = limit
-            chunks.append(line[:cut])
-            line = line[cut:].lstrip()
-        candidate = f"{current}\n{line}" if current else line
-        if len(candidate) > limit:
-            chunks.append(current)
-            current = line
-        else:
-            current = candidate
-    if current:
-        chunks.append(current)
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n", limit // 2, limit + 1)
+        if cut < 0:
+            cut = text.rfind(" ", limit // 2, limit + 1)
+        if cut < 0:
+            cut = limit
+        chunks.append(text[:cut])
+        text = text[cut:].lstrip()
+    if text:
+        chunks.append(text)
     return chunks or [""]
 
 
@@ -828,29 +817,88 @@ async def _deliver_answer(message: Message, chat_id: int, screen: int,
     return sent
 
 
+def answer_header(year, week, day, subject_id):
+    day_date = date.fromisocalendar(year, week, day)
+    return (f"{day_date.day} {int_to_month[day_date.month]} "
+            f"{int_to_weekday[day]} {subject_name(subject_id)}")
+
+
+def answer_screen(year, week, day, subject_id, task_id, revision_id, text, page=0):
+    header = answer_header(year, week, day, subject_id)
+    chunks = split_html_message(f"{header}\n\n{text}")
+    keyboard = generate_InlineKeyboardMarkup_for_answer(
+        year, week, day, subject_id, task_id, revision_id)
+    if len(chunks) == 1:
+        return chunks[0], keyboard
+
+    page = max(0, min(page, len(chunks) - 1))
+    prefix = f"ans:{year}:{week}:{day}:{subject_id}:{task_id}:{revision_id}"
+    buttons = []
+    if page > 0:
+        buttons.append(InlineKeyboardButton(
+            text="← Предыдущая часть", callback_data=f"{prefix}:{page - 1}"))
+    if page + 1 < len(chunks):
+        buttons.append(InlineKeyboardButton(
+            text="Далее →", callback_data=f"{prefix}:{page + 1}"))
+    keyboard.inline_keyboard.insert(0, buttons)
+    return f"<b>Часть {page + 1} из {len(chunks)}</b>\n\n{chunks[page]}", keyboard
+
+
+async def _deliver_rich(message, chat_id, screen, rich, keyboard):
+    current = _screen_version.get(chat_id, 0) == screen
+    own = message.from_user is None or message.from_user.is_bot
+    if current and own and _is_last(message) and not (message.photo or message.document or message.video):
+        try:
+            await message.edit_text(rich_message=rich, reply_markup=keyboard, parse_mode=None)
+        except TelegramBadRequest as error:
+            if "message is not modified" not in str(error):
+                raise
+        _remember(message)
+    else:
+        sent = await message.bot.send_rich_message(
+            chat_id=chat_id, rich_message=rich, reply_markup=keyboard,
+            message_thread_id=message.message_thread_id if message.is_topic_message else None)
+        if current and own:
+            _replace_screen(message, sent)
+        else:
+            _remember(sent)
+    if current:
+        _bump_screen(chat_id)
+
+
 async def _render_answer(message: Message, chat_id: int, screen: int, *,
                          year: int, week: int, day: int, subject_id: int,
                          task_id: int, revision_id: int, text: str) -> None:
-    """Рисует ответ с заголовком и кнопками, разбивая его на части."""
-    day_date = date.fromisocalendar(year, week, day)
-    header = (f"{day_date.day} {int_to_month[day_date.month]} "
-              f"{int_to_weekday[day]} {subject_name(subject_id)}\n\n")
-    chunks = split_html_message(header + text)
-    keyboard = generate_InlineKeyboardMarkup_for_answer(
-        year, week, day, subject_id, task_id, revision_id)
-    # Первую часть показываем в том же сообщении, остальные — новыми:
-    # длинный ответ в одно сообщение Telegram не влезает.
+    args = year, week, day, subject_id, task_id, revision_id
+    header = answer_header(year, week, day, subject_id)
+    if text.startswith("rich-html:\n"):
+        text = text.removeprefix("rich-html:\n")
+        rich = InputRichMessage(html=text)
+    else:
+        rich = InputRichMessage(markdown=f"## {header}\n\n{text}")
     async with _chat_lock(chat_id):
-        sent = await _deliver_answer(
-            message, chat_id, screen, chunks[0],
-            keyboard if len(chunks) == 1 else None, rendered=True)
-        rest = chunks[1:]
-        for number, chunk in enumerate(rest):
-            last = number == len(rest) - 1
-            sent = await sent.answer(
-                chunk, reply_markup=keyboard if last else None,
-                parse_mode="HTML")
-            _remember(sent)
+        if len(rich.markdown or rich.html) <= 32768:
+            keyboard = generate_InlineKeyboardMarkup_for_answer(*args)
+            try:
+                await _deliver_rich(message, chat_id, screen, rich, keyboard)
+                return
+            except TelegramBadRequest:
+                logger.warning("Telegram отклонил Rich Message задачи %d, показываю текст", task_id)
+        content, keyboard = answer_screen(*args, text)
+        await _deliver_answer(message, chat_id, screen, content, keyboard, rendered=True)
+
+
+@dp.callback_query(F.data.startswith("ans:"))
+async def answer_page(callback: CallbackQuery):
+    year, week, day, subject_id, task_id, revision_id, page = map(
+        int, callback.data.split(":")[1:])
+    context = await _fix_context(callback.from_user.id, task_id, revision_id)
+    if not context or not context[1]:
+        await _tg_reply(callback.message, "Ответ больше недоступен.")
+        return
+    content, keyboard = answer_screen(
+        year, week, day, subject_id, task_id, revision_id, context[1], page)
+    await _show_text(callback.message, content, keyboard, rendered=True)
 
 
 def _is_feedback_rejected(answer: str) -> bool:
@@ -1269,11 +1317,16 @@ async def show_answer(callback: CallbackQuery):
             await _show_text(callback.message,
                              "Это задание нельзя выполнить текстом.")
         return
+    if task.solution:
+        await _render_answer(
+            callback.message, chat_id, _screen_version.get(chat_id, 0),
+            year=year, week=week, day=day, subject_id=subject_id,
+            task_id=task_id, revision_id=0, text=task.solution)
+        return
+
     is_retell = task.status == TaskStatus.RETELL
     progress = "Готовлю пересказ…" if is_retell else "Решаю задание…"
 
-    # Если ниже экрана уже лежит файл вложения, экран переносится вниз:
-    # иначе ответ разорвётся на «часть 1 → файл → часть 2».
     # Версию экрана запоминаем здесь: по ней видно, ушёл ли ученик, пока
     # считался ИИ (очередь чата этот обработчик не занимает).
     async with _chat_lock(chat_id):

@@ -15,6 +15,7 @@ TIMEOUTS = {
     "editMessageReplyMarkup": 3,
     "deleteMessage": 3,
     "sendMessage": 6,
+    "sendRichMessage": 6,
     "sendPhoto": 15,
     "editMessageMedia": 15,
     "sendDocument": 90,
@@ -51,7 +52,8 @@ async def request(method, send):
         return await send()
     except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter) as error:
         if name == "getUpdates" and isinstance(error, TelegramRetryAfter):
-            logger.warning("Telegram приостановил опрос на %d с", error.retry_after)
+            logger.warning("Telegram приостановил опрос на %d с",
+                           error.retry_after)
             await asyncio.sleep(error.retry_after)
             raise
         delay = retry_delay(name, error)

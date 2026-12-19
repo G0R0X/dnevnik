@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from ai import promts
 from ai.client import aiclient
 from ai.page_text import get_pages_text
+from ai.prepare import indexed_task_pages
 from db.crud.main import get_homework, get_homework_task, get_homework_textbook_path, get_materials, get_subject, save_task_solution
 from db.models.homework_tasks import TaskStatus
 from db.session import SessionLocal
@@ -18,6 +19,7 @@ from file_handling.main import (
     get_attachment_path,
     get_textbook_pages,
     limit_attachment_text,
+    normalize_target,
     read_attachment,
 )
 
@@ -84,7 +86,7 @@ def build_solve_prompt(context: SolveContext, targets: list[str],
                        feedback: str | None = None,
                        previous_answer: str | None = None) -> list[dict]:
     """Собирает промпт: каркас + блоки под то, что реально приложено."""
-    requirements = promts.SOLVE_REQUIREMENTS
+    requirements = promts.SOLVE_REQUIREMENTS + "\n" + promts.ANSWER_FORMAT
     if len(targets) > 1:
         requirements += promts.SOLVE_MULTI_TARGET_REQUIREMENT
 
@@ -121,7 +123,7 @@ def build_retell_prompt(context: SolveContext, text: str,
         "paragraphs": context.textbook_paragraphs,
         "text": text,
     }
-    system = promts.RETELL_PARAGRAPH_PROMT
+    system = promts.RETELL_PARAGRAPH_PROMT + promts.ANSWER_FORMAT
     if feedback:
         system += promts.SOLVE_FEEDBACK_BLOCK
     return _with_feedback([
@@ -152,8 +154,14 @@ async def load_solve_context(task_id: int) -> SolveContext | None:
         ]
         attachment_texts, attachment_images = (
             ([], {}) if is_retell else _attachment_content(files))
-        page_images = {} if is_retell else _page_images(
-            textbook_path, task.textbook_pages or [])
+        pages = list(task.textbook_pages or [])
+        if not is_retell and textbook_path and task.targets:
+            pages, missing, _ = indexed_task_pages(
+                textbook_path, pages, task.targets, task.instruction)
+            if missing:
+                logger.warning("Задача %d: в индексе не найдено номеров %d из %d",
+                               task_id, len(missing), len(task.targets))
+        page_images = {} if is_retell else _page_images(textbook_path, pages)
 
         return SolveContext(
             instruction=task.instruction,
@@ -163,7 +171,7 @@ async def load_solve_context(task_id: int) -> SolveContext | None:
             status=task.status,
             textbook_path=textbook_path,
             textbook_paragraphs=list(task.textbook_paragraphs or []),
-            textbook_pages=list(task.textbook_pages or []),
+            textbook_pages=pages,
             page_images=page_images,
             attachment_images=attachment_images,
             attachment_texts=attachment_texts,
@@ -308,6 +316,57 @@ async def solve_task(task_id: int, targets: list[str] | None = None,
                                  revision_id)
 
 
+async def _generate_solution(prompt, images):
+    if images:
+        answer = await aiclient.generate_with_images(prompt, images)
+    else:
+        answer = await aiclient.generate(prompt)
+    return _clean_answer(answer)
+
+
+def _numbered_sections(answer, targets):
+    sections = {}
+    current = None
+    for line in answer.splitlines():
+        label = line.strip(" \t*#:.")
+        key = normalize_target(label)
+        if key in targets and ("№" in label or "**" in line or "." in key):
+            if key in sections:
+                return {}
+            current = key
+            sections[current] = [line]
+        elif current is not None:
+            sections[current].append(line)
+    return {key: "\n".join(lines).strip() for key, lines in sections.items()
+            if any(line.strip() for line in lines[1:])}
+
+
+async def _complete_solution(task_id, context, targets, answer):
+    numbers = {normalize_target(t): t for t in targets}
+    if len(numbers) < 2 or len(numbers) != len(targets) or not answer:
+        return answer
+    sections = _numbered_sections(answer, numbers)
+    missing = [t for key, t in numbers.items() if key not in sections]
+    if not missing or not sections or not answer.startswith(next(iter(sections.values()))):
+        return answer
+
+    logger.info("Задача %d: запрашиваю пропущенные номера, %d из %d",
+                task_id, len(missing), len(numbers))
+    prompt = build_solve_prompt(context, missing)
+    prompt[0]["content"] += promts.SOLVE_MISSING_BLOCK
+    try:
+        extra = await _generate_solution(prompt, context.images)
+    except Exception:
+        logger.exception("Задача %d: не удалось дополнить решение", task_id)
+        return answer
+    additions = _numbered_sections(extra, numbers)
+    logger.info("Задача %d: дополнение получено%s", task_id, _usage_note())
+    if not all(key in sections or key in additions for key in numbers):
+        logger.warning("Задача %d: в дополнении остались пропуски", task_id)
+        return answer
+    return "\n\n".join(sections.get(key) or additions[key] for key in numbers)
+
+
 async def _solve_task(task_id: int, targets: list[str] | None = None,
                       feedback: str | None = None,
                       previous_answer: str | None = None,
@@ -345,15 +404,14 @@ async def _solve_task(task_id: int, targets: list[str] | None = None,
                     task_id, context.subject_name, _model_name(), len(targets),
                     ", с картинками" if context.images else "")
     started = time.perf_counter()
-    if context.images:
-        answer = await aiclient.generate_with_images(prompt, context.images)
-    else:
-        answer = await aiclient.generate(prompt)
+    answer = await _generate_solution(prompt, context.images)
     seconds = time.perf_counter() - started
-    answer = _clean_answer(answer)
     logger.info("ИИ: %s задачи %d готово за %.1f с, символов %d%s",
                 "перерешение" if feedback else "решение",
                 task_id, seconds, len(answer), _usage_note())
+
+    if not feedback:
+        answer = await _complete_solution(task_id, context, targets, answer)
 
     # частичное решение не сохраняем: иначе оно затрёт ответ по всему заданию;
     # правку не сохраняем никогда — она личная и живёт в solution_revisions

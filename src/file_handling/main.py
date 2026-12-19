@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import zipfile
+from functools import cache
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -177,7 +178,7 @@ def get_pages_for_paragraphs(textbook_path: str, paragraphs: list[int],
 
 
 _TARGET_PREFIX_RE = re.compile(
-    r"^(?:упражнени[ея]|упр\.?|exercise|ex\.?|задани[ея]|task)\s+(?=\d)",
+    r"^(?:упражнени[ея]|упр\.?|exercise|ex\.?|задани[ея]|task)\s*[№#]?\s*(?=\d)",
     re.IGNORECASE,
 )
 
@@ -282,11 +283,12 @@ def get_page_unit_from_index(textbook_path: str, pages: list[int]) -> str | None
     index = load_exercises(textbook_path)
     if index is None:
         return None
-    for page in pages:
-        unit = index.get("pages", {}).get(str(page), {}).get("unit")
-        if unit:
-            return unit
-    return None
+    units = {data["unit"] for page in pages
+             if (data := index.get("pages", {}).get(str(page))) and data.get("unit")}
+    if not units:
+        by_page = get_page_units(textbook_path)
+        units = {by_page[p] for p in pages if p in by_page}
+    return next(iter(units)) if len(units) == 1 else None
 
 
 def _matches_target(number: str, block: str, target: str) -> bool:
@@ -316,8 +318,26 @@ def _matches_target(number: str, block: str, target: str) -> bool:
     return head.startswith(block) or block.startswith(head)
 
 
+@cache
+def _exercise_limits() -> dict[str, int]:
+    path = BOOKS_DIR / "exercise_limits.json"
+    if not path.exists():
+        logger.warning("Нет %s, поиск упражнений по всей книге", path)
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def last_exercise_page(textbook_path: str) -> int | None:
+    limit = _exercise_limits().get(textbook_path.strip("/"))
+    if limit:
+        return limit
+    structure = load_structure(textbook_path)
+    return structure["total_pages"] if structure else None
+
+
 def find_pages_by_targets(textbook_path: str, targets: list[str],
-                          unit=None) -> tuple[list[int], list[str]]:
+                          unit=None, *, anchors=()) -> tuple[list[int], list[str]]:
     """Ищет страницы с заданиями по готовому индексу, без обращения к ИИ.
 
     Возвращает (PDF-страницы, ненайденные targets). Если индекса нет,
@@ -337,19 +357,19 @@ def find_pages_by_targets(textbook_path: str, targets: list[str],
 
     # Индекс нормализуем один раз на вызов: каждый элемент сравнивается
     # с каждым target, поэтому нормализация в цикле стоит targets × items.
-    index: list[tuple[int, list[tuple[str, str]]]] = []
+    last_page = last_exercise_page(textbook_path)
+    index: dict[int, list[tuple[str, str]]] = {}
     for page, data in exercises.get("pages", {}).items():
         page_number = int(page)
+        if last_page and page_number > last_page:
+            continue
         if allowed is not None and page_number not in allowed:
             continue
-        index.append((
-            page_number,
-            [
-                (normalize_target(item.get("number") or ""),
-                 normalize_target(item.get("block") or ""))
-                for item in data.get("items", [])
-            ],
-        ))
+        index[page_number] = [
+            (normalize_target(item.get("number") or ""),
+             normalize_target(item.get("block") or ""))
+            for item in data.get("items", [])
+        ]
 
     pages: set[int] = set()
     missing: list[str] = []
@@ -357,16 +377,30 @@ def find_pages_by_targets(textbook_path: str, targets: list[str],
         text = normalize_target(target)
         target_pages = set()
         target_units = set()
-        for page_number, items in index:
-            if any(_matches_target(number, block, text) for number, block in items):
+        for page_number, items in index.items():
+            # На продолжении вопросов заголовок рубрики часто остаётся на предыдущей странице.
+            previous = index.get(page_number - 1, [])
+            continued = previous[-1][1] if previous and page_number - 1 in anchors else ""
+            if any(_matches_target(number, block or continued, text) for number, block in items):
                 target_pages.add(page_number)
                 if page_number in page_units:
                     target_units.add(page_units[page_number])
+        if not target_pages and allowed is not None:
+            # В Unit индекс хранит номер 12, а в дневнике может стоять 12B или 12В.
+            part = re.fullmatch(r"(\d+)\s*[a-dавсд]", text)
+            if part:
+                target_pages = {page for page, items in index.items()
+                                if any(number == part[1] for number, _ in items)}
         if len(target_units) > 1:
             # Номер повторяется в разных Unit'ах — без указания Unit'а
             # непонятно, какой открывать. Пусть решает ИИ по страницам.
             missing.append(str(target))
         elif target_pages:
+            if anchors and len(target_pages) > 1:
+                distances = {p: min(abs(p - a) for a in anchors) for p in target_pages}
+                nearest = min(distances.values())
+                if nearest <= 4:
+                    target_pages = {p for p, d in distances.items() if d <= nearest + 1}
             pages.update(target_pages)
         else:
             missing.append(str(target))

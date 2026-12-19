@@ -22,7 +22,7 @@ from file_handling.main import (
     get_page_unit_from_index,
     get_pages_for_paragraphs,
     get_textbook_pages,
-    load_structure,
+    last_exercise_page,
     normalize_target,
     printed_to_pdf,
 )
@@ -153,7 +153,7 @@ async def search_task_pages(instruction: str, targets: list[str], textbook_path:
     параграфа бесплатным GigaChat, при промахе — GLM. Если не помогла
     и вторая модель — возвращаем весь диапазон параграфа.
     """
-    total_pages = _total_pages(textbook_path)
+    total_pages = last_exercise_page(textbook_path) or 0
 
     index_pages, missing = ([], [str(t) for t in targets])
     if targets:
@@ -163,6 +163,8 @@ async def search_task_pages(instruction: str, targets: list[str], textbook_path:
             return _add_continuation_pages(index_pages, total_pages)
 
     paragraph_pages = get_pages_for_paragraphs(textbook_path, paragraphs)
+    if targets and total_pages:
+        paragraph_pages = [p for p in paragraph_pages if p <= total_pages]
     if not paragraph_pages:
         # индекс нашёл хоть что-то, а сузить больше нечем
         return _add_continuation_pages(index_pages, total_pages) if index_pages else []
@@ -183,11 +185,6 @@ async def search_task_pages(instruction: str, targets: list[str], textbook_path:
     if all(_normalize(t) in found_norm for t in targets):
         return _add_continuation_pages(found_pages, total_pages)
     return paragraph_pages
-
-
-def _total_pages(textbook_path: str) -> int:
-    structure = load_structure(textbook_path)
-    return int(structure["total_pages"]) if structure else 0
 
 
 def _add_continuation_pages(found_pages: list[int], last_page: int) -> list[int]:
@@ -372,6 +369,10 @@ def _parse_page_numbers(raw: list) -> list[int]:
     """Достаёт номера страниц даже из «238-239» или «стр. 60»."""
     pages: list[int] = []
     for value in raw:
+        interval = re.fullmatch(r"(?:стр\.?\s*)?(\d+)\s*[-–—]\s*(\d+)", str(value).strip(), re.I)
+        if interval and 0 < int(interval[2]) - int(interval[1]) <= 30:
+            pages.extend(range(int(interval[1]), int(interval[2]) + 1))
+            continue
         pages.extend(int(number) for number in re.findall(r"\d+", str(value)))
     return pages
 
@@ -381,6 +382,20 @@ def _pages_to_pdf(pages: list[int], textbook_path: str | None) -> list[int]:
     if not pages or not textbook_path:
         return pages
     return [printed_to_pdf(textbook_path, page) for page in pages]
+
+
+def indexed_task_pages(textbook_path, pages, targets, instruction, paragraphs=()):
+    unit = _unit_from_text(instruction, *(str(p) for p in paragraphs))
+    if not unit and pages:
+        unit = get_page_unit_from_index(textbook_path, pages)
+    if not targets:
+        return pages, [], unit
+    found, missing = find_pages_by_targets(textbook_path, targets, unit, anchors=pages)
+    last_page = last_exercise_page(textbook_path)
+    if last_page and found:
+        pages = [p for p in pages if p <= last_page]
+    extra = _add_continuation_pages(found, last_page or 0)
+    return sorted(set(pages) | set(extra)), missing, unit
 
 
 async def _resolve_task(item: dict, textbook_path: str | None,
@@ -397,11 +412,6 @@ async def _resolve_task(item: dict, textbook_path: str | None,
     needs_textbook = bool(item.get("needs_textbook"))
     raw_paragraphs = item.get("textbook_paragraphs") or []
     paragraphs = [int(p) for p in raw_paragraphs if str(p).strip().isdigit()]
-    unit = _unit_from_text(instruction, *(str(p) for p in raw_paragraphs))
-    if unit is None and pages and textbook_path:
-        # Страницы из текста ДЗ могут быть словарём/приложением: заголовок
-        # Unit'а на них подскажет, в каком Unit'е искать номера заданий.
-        unit = get_page_unit_from_index(textbook_path, pages)
     targets = [t for t in (_clean_target(x)
                            for x in (item.get("targets") or [])) if t]
     if not paragraphs and targets:
@@ -441,29 +451,14 @@ async def _resolve_task(item: dict, textbook_path: str | None,
 
     if (status in ("ready", "needs_materials", "needs_clarification")
             and textbook_path):
-        # Индекс знает, где номера напечатаны, — он точнее страниц из текста
-        # ДЗ (там могут быть страницы словаря или приложения).
-        missing: list[str] = []
-        if targets:
-            found, missing = find_pages_by_targets(
-                textbook_path, targets, unit)
-            if found:
-                # Страницы из текста ДЗ не выбрасываем: в английском задание
-                # «Упр.22-27. Стр.238-239» ссылается и на упражнения, и на
-                # словарь, который как раз на 238–239. Частичный результат
-                # тоже нужен: остальные номера доищем ниже.
-                pages = sorted(
-                    set(pages)
-                    | set(_add_continuation_pages(
-                        found, _total_pages(textbook_path))))
-        if not pages and paragraphs:
-            # Индекс не дал ни одной страницы (его нет или номера не нашлись) —
-            # ищем по страницам параграфа. Без этого задача уходила бы в ИИ
-            # с одними номерами и возвращала бы отказ.
+        pages, missing, unit = indexed_task_pages(
+            textbook_path, pages, targets, instruction, raw_paragraphs)
+        if paragraphs and (not pages or missing):
             try:
                 searched = await search_task_pages(
                     instruction, missing, textbook_path, paragraphs, unit)
             except Exception:
+                logger.exception("Не удалось найти страницы параграфов %s", paragraphs)
                 searched = []
             pages = sorted(set(pages) | set(searched))
 
