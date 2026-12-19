@@ -866,6 +866,14 @@ async def _deliver_rich(message, chat_id, screen, rich, keyboard):
         _bump_screen(chat_id)
 
 
+def format_fractional_powers(text: str) -> str:
+    def format_formula(match):
+        return re.sub(r"\^\{\s*([+-]?)\s*(\d+)\s*/\s*(\d+)\s*\}",
+                      r"^{\1\\frac{\2}{\3}}", match[0])
+
+    return re.sub(r"\$\$[^$]+\$\$|\$[^$\n]+\$", format_formula, text)
+
+
 async def _render_answer(message: Message, chat_id: int, screen: int, *,
                          year: int, week: int, day: int, subject_id: int,
                          task_id: int, revision_id: int, text: str) -> None:
@@ -875,7 +883,7 @@ async def _render_answer(message: Message, chat_id: int, screen: int, *,
         text = text.removeprefix("rich-html:\n")
         rich = InputRichMessage(html=text)
     else:
-        rich = InputRichMessage(markdown=f"## {header}\n\n{text}")
+        rich = InputRichMessage(markdown=f"## {header}\n\n{format_fractional_powers(text)}")
     async with _chat_lock(chat_id):
         if len(rich.markdown or rich.html) <= 32768:
             keyboard = generate_InlineKeyboardMarkup_for_answer(*args)
