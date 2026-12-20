@@ -515,15 +515,9 @@ async def get_homework_tasks(session: AsyncSession, homework_id: int) -> list[ho
     return result.scalars().all()
 
 
-async def get_solvable_homework_tasks(session: AsyncSession, homework_id: int) -> list[homework_tasks.HomeworkTask]:
-    result = await session.execute(
-        select(homework_tasks.HomeworkTask).where(and_(
-            homework_tasks.HomeworkTask.homework_id == homework_id,
-            homework_tasks.HomeworkTask.status.in_(
-                (TaskStatus.READY, TaskStatus.RETELL)),
-        ))
-    )
-    return result.scalars().all()
+async def get_visible_homework_tasks(session: AsyncSession, homework_id: int) -> list[homework_tasks.HomeworkTask]:
+    tasks = await get_homework_tasks(session, homework_id)
+    return [task for task in tasks if task.status != TaskStatus.NOT_SOLVABLE or task.textbook_pages]
 
 
 async def get_homework_task(session: AsyncSession, task_id: int) -> homework_tasks.HomeworkTask | None:

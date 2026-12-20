@@ -1,4 +1,4 @@
-from ai.prepare import _resolve_task
+from ai.prepare import _resolve_task, analyse
 from db.models.homework_tasks import TaskStatus
 
 # Путь нужен только чтобы `_pages_to_pdf` не выбрасывал страницы; файлов
@@ -6,7 +6,7 @@ from db.models.homework_tasks import TaskStatus
 BOOK = "test/book"
 
 
-async def test_clarification_with_page_becomes_ready():
+async def test_page_without_instruction_is_view_only():
     task = await _resolve_task({
         "instruction": "Стр.126.",
         "status": "needs_clarification",
@@ -14,7 +14,7 @@ async def test_clarification_with_page_becomes_ready():
         "targets": [],
     }, BOOK)
 
-    assert task.status == TaskStatus.READY
+    assert task.status == TaskStatus.NOT_SOLVABLE
     assert task.textbook_pages == [126]
     assert task.targets is None
 
@@ -31,16 +31,36 @@ async def test_clarification_with_file_becomes_ready():
     assert task.textbook_pages is None
 
 
-async def test_clarification_with_link_becomes_ready():
+async def test_link_is_not_a_source_for_a_solution():
     task = await _resolve_task({
         "instruction": "Открыть ссылку и выписать определения",
         "status": "needs_materials",
         "textbook_pages": [],
         "targets": [],
-    }, None, has_links=True)
+    }, None)
 
-    assert task.status == TaskStatus.READY
+    assert task.status == TaskStatus.NOT_SOLVABLE
     assert task.textbook_pages is None
+
+
+async def test_page_reference_and_platform_without_conditions():
+    for text in ("ФГИС", "выполнить фгис", "Решить https://example.org/task"):
+        items = await analyse(text, "Биология", [])
+        assert all(item["status"] == "not_solvable" for item in items)
+    assert await analyse("https://example.org", "История", []) == []
+    item, = await analyse("Стр.126.", "Английский", [])
+    task = await _resolve_task(item, "english/1")
+    assert task.textbook_pages == [124]
+    assert task.status == TaskStatus.NOT_SOLVABLE
+
+
+async def test_english_exercise_uses_unit_from_other_task():
+    task = await _resolve_task({
+        "instruction": "Упр.12В", "targets": ["12В"],
+        "status": "needs_materials", "needs_textbook": True,
+    }, "english/1", shared_unit="Unit Three")
+    assert task.status == TaskStatus.READY
+    assert task.textbook_pages == [133, 134]
 
 
 async def test_clarification_without_materials_stays_not_solvable():

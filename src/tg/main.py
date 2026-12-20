@@ -1,4 +1,4 @@
-from db.crud.main import get_solvable_homework_tasks
+from db.crud.main import get_visible_homework_tasks
 from ai.solve import solve_task
 from ai.client import ModelRefusal
 from file_handling.main import BOOKS_DIR, get_attachment_path, pdf_to_printed
@@ -491,7 +491,7 @@ def generate_InlineKeyboardMarkup_for_lesson(files, links, year, week, day, subj
             )
         ])
     for task in tasks:
-        icon = "📖 " if task.status == TaskStatus.RETELL else "📝 "
+        icon = "📝 " if task.status == TaskStatus.READY else "📖 "
         lst.append([
             InlineKeyboardButton(
                 text=icon + shorten_button_text(task.instruction),
@@ -535,7 +535,7 @@ def generate_InlineKeyboardMarkup_for_card(year, week, day, subject_id, task, te
         ])
         # У пересказа страниц целый параграф (15–20 штук): отдельные кнопки
         # заняли бы пол-экрана, а листать удобнее стрелками на самой странице.
-        if task.status != TaskStatus.RETELL:
+        if task.status == TaskStatus.READY:
             # Отдельная кнопка на каждую страницу задания: в английском задание
             # ссылается и на упражнения, и на словарь далеко в конце книги.
             row = []
@@ -854,6 +854,7 @@ async def _deliver_rich(message, chat_id, screen, rich, keyboard):
             if "message is not modified" not in str(error):
                 raise
         _remember(message)
+        action = "редактирование"
     else:
         sent = await message.bot.send_rich_message(
             chat_id=chat_id, rich_message=rich, reply_markup=keyboard,
@@ -862,8 +863,10 @@ async def _deliver_rich(message, chat_id, screen, rich, keyboard):
             _replace_screen(message, sent)
         else:
             _remember(sent)
+        action = "новое сообщение"
     if current:
         _bump_screen(chat_id)
+    return action
 
 
 def format_fractional_powers(text: str) -> str:
@@ -884,16 +887,22 @@ async def _render_answer(message: Message, chat_id: int, screen: int, *,
         rich = InputRichMessage(html=text)
     else:
         rich = InputRichMessage(markdown=f"## {header}\n\n{format_fractional_powers(text)}")
+    started = asyncio.get_running_loop().time()
     async with _chat_lock(chat_id):
+        locked = asyncio.get_running_loop().time()
         if len(rich.markdown or rich.html) <= 32768:
             keyboard = generate_InlineKeyboardMarkup_for_answer(*args)
             try:
-                await _deliver_rich(message, chat_id, screen, rich, keyboard)
+                action = await _deliver_rich(message, chat_id, screen, rich, keyboard)
+                logger.info("Ответ задачи %d: очередь %.2f с, Telegram подтвердил %s за %.2f с",
+                            task_id, locked - started, action, asyncio.get_running_loop().time() - locked)
                 return
             except TelegramBadRequest:
                 logger.warning("Telegram отклонил Rich Message задачи %d, показываю текст", task_id)
         content, keyboard = answer_screen(*args, text)
         await _deliver_answer(message, chat_id, screen, content, keyboard, rendered=True)
+        logger.info("Ответ задачи %d: Telegram подтвердил текст за %.2f с",
+                    task_id, asyncio.get_running_loop().time() - locked)
 
 
 @dp.callback_query(F.data.startswith("ans:"))
@@ -1190,7 +1199,7 @@ async def lesson(callback: CallbackQuery):
             group_ids)
         tasks = []
         for homework in homeworks_list:
-            tasks.extend(await get_solvable_homework_tasks(session, homework.id))
+            tasks.extend(await get_visible_homework_tasks(session, homework.id))
     answer = []
     day_date = date.fromisocalendar(year, week, day)
     for homework in homeworks_list:

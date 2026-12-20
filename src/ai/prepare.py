@@ -43,8 +43,26 @@ def build_analyse_prompt(homework_text: str, subject_name: str, materials: list[
     ]
 
 
+_URL = re.compile(r"(?:https?://|www\.)\S+", re.I)
+_PAGES_ONLY = re.compile(r"(?:стр(?:аниц[аы])?|с|p)\.?\s*(\d+(?:\s*[-–—,]\s*\d+)*)\.?", re.I)
+_PLATFORM = re.compile(r"(?:(?:выполнить|решить|пройти)\s+)?(?:задани[ея]\s+)?"
+                       r"(?:(?:на|в)\s+)?(?:фгис(?:\s+моя школа)?|моя школа)", re.I)
+_NO_CONDITION = re.compile(
+    r"(?:(?:решить|выполнить|сделать|пройти|открыть|посмотреть|написать)\s*)?"
+    r"(?:(?:задани[ея]|дз|тест|конспект)\s*)?(?:(?:по )?ссылк[еау])?", re.I)
+
+
 async def analyse(homework_text: str, subject_name: str, materials: list[dict]) -> list[dict]:
     """Вызов ИИ №1 — разбиение ДЗ на задачи."""
+    homework_text = _URL.sub(" ", homework_text).strip(" \n\r\t.,;:–—-")
+    materials = [{"kind": "file", "title": m["title"]} for m in materials if m["kind"] == "file"]
+    if not homework_text:
+        return []
+    if pages := _PAGES_ONLY.fullmatch(homework_text):
+        return [dict(instruction=homework_text, status="not_solvable",
+                     textbook_pages=pages[1].split(","))]
+    if _PLATFORM.fullmatch(homework_text) or (not materials and _NO_CONDITION.fullmatch(homework_text)):
+        return [dict(instruction=homework_text, status="not_solvable")]
     prompt = build_analyse_prompt(homework_text, subject_name, materials)
     for attempt in range(1, 4):
         try:
@@ -222,7 +240,7 @@ async def prepare_homework(homework_id: int, force: bool = False) -> list[Homewo
             logger.info("ДЗ %d: задачи уже есть, разбор пропущен", homework_id)
             return existing
         subject = await get_subject(session, homework.subject_id)
-        files, links = await get_materials(session, homework_id)
+        files, _ = await get_materials(session, homework_id)
 
         homework_text = homework.text
         subject_name = subject.name_ru if subject else ""
@@ -231,14 +249,7 @@ async def prepare_homework(homework_id: int, force: bool = False) -> list[Homewo
         textbook_path = (await get_homework_textbook_path(session, homework_id)
                          if subject else None)
         has_files = bool(files)
-        has_links = bool(links)
-
-        materials = []
-        for f in files:
-            materials.append({"kind": "file", "title": f.title, "url": f.url})
-        for link in links:
-            materials.append(
-                {"kind": "link", "title": link.title, "url": link.url})
+        materials = [{"kind": "file", "title": f.title} for f in files]
 
     if not homework_text.strip():
         logger.info("ДЗ %d: пустой текст, разбирать нечего", homework_id)
@@ -248,10 +259,17 @@ async def prepare_homework(homework_id: int, force: bool = False) -> list[Homewo
                  homework_id, subject_name, len(materials), len(homework_text))
     tasks_data = await analyse(homework_text, subject_name, materials)
 
+    unit = None
+    if textbook_path and len(tasks_data) > 1:
+        printed = [p for item in tasks_data
+                   for p in _parse_page_numbers(item.get("textbook_pages") or [])]
+        if printed:
+            unit = get_page_unit_from_index(textbook_path, _pages_to_pdf(printed, textbook_path))
+
     result_tasks: list[HomeworkTask] = []
     for item in tasks_data:
         result = await _resolve_task(
-            item, textbook_path, has_files=has_files, has_links=has_links)
+            item, textbook_path, has_files=has_files, shared_unit=unit)
         if result is not None:
             result_tasks.extend(_split_retell_task(result, textbook_path))
 
@@ -384,10 +402,12 @@ def _pages_to_pdf(pages: list[int], textbook_path: str | None) -> list[int]:
     return [printed_to_pdf(textbook_path, page) for page in pages]
 
 
-def indexed_task_pages(textbook_path, pages, targets, instruction, paragraphs=()):
+def indexed_task_pages(textbook_path, pages, targets, instruction, paragraphs=(), shared_unit=None):
     unit = _unit_from_text(instruction, *(str(p) for p in paragraphs))
     if not unit and pages:
         unit = get_page_unit_from_index(textbook_path, pages)
+    if not unit and not pages:
+        unit = shared_unit
     if not targets:
         return pages, [], unit
     found, missing = find_pages_by_targets(textbook_path, targets, unit, anchors=pages)
@@ -400,11 +420,14 @@ def indexed_task_pages(textbook_path, pages, targets, instruction, paragraphs=()
 
 async def _resolve_task(item: dict, textbook_path: str | None,
                         has_files: bool = False,
-                        has_links: bool = False) -> HomeworkTask | None:
+                        shared_unit: str | None = None) -> HomeworkTask | None:
     instruction = (item.get("instruction") or "").strip()
     if not instruction:
         return None
     status = (item.get("status") or "").strip().lower()
+    if (_PAGES_ONLY.fullmatch(instruction) or _PLATFORM.fullmatch(instruction)
+            or (not has_files and _NO_CONDITION.fullmatch(instruction))):
+        status = "not_solvable"
     raw_pages = _parse_page_numbers(item.get("textbook_pages") or [])
     # Без учебника печатные номера — страницы несуществующей книги. В БД их
     # не сохраняем: иначе бот предлагает открыть страницу, которой нет.
@@ -452,7 +475,7 @@ async def _resolve_task(item: dict, textbook_path: str | None,
     if (status in ("ready", "needs_materials", "needs_clarification")
             and textbook_path):
         pages, missing, unit = indexed_task_pages(
-            textbook_path, pages, targets, instruction, raw_paragraphs)
+            textbook_path, pages, targets, instruction, raw_paragraphs, shared_unit)
         if paragraphs and (not pages or missing):
             try:
                 searched = await search_task_pages(
@@ -463,7 +486,7 @@ async def _resolve_task(item: dict, textbook_path: str | None,
             pages = sorted(set(pages) | set(searched))
 
     if status == "ready":
-        if (not textbook_path and not has_files and not has_links
+        if (not textbook_path and not has_files
                 and (needs_textbook or paragraphs or raw_pages or targets)):
             # Задание ссылается на книгу, которой у группы нет: решать не по
             # чему. Задачи без ссылки на книгу («повторить типы реакций»)
@@ -475,7 +498,7 @@ async def _resolve_task(item: dict, textbook_path: str | None,
                 textbook_pages=None,
                 targets=targets or None,
             )
-        if (textbook_path and not pages and not has_files and not has_links
+        if (textbook_path and not pages and not has_files
                 and (needs_textbook or raw_paragraphs)):
             # Учебник есть, но задание в нём найти не удалось: решать не по
             # чему, а пустой вызов ИИ дал бы только пересказ номера.
@@ -499,13 +522,10 @@ async def _resolve_task(item: dict, textbook_path: str | None,
             instruction=instruction,
             status=TaskStatus.NOT_SOLVABLE,
             textbook_paragraphs=paragraphs or None,
-            textbook_pages=None,
+            textbook_pages=pages or None,
             targets=targets or None,
         )
 
-    # needs_materials и needs_clarification доводим тем же путём: страница
-    # из текста ДЗ, параграф учебника или приложенный файл. «Стр.126.» —
-    # это не «непонятно что делать», а задание по конкретной странице.
     if status in ("needs_materials", "needs_clarification"):
         if pages and textbook_path:
             return HomeworkTask(
@@ -515,8 +535,7 @@ async def _resolve_task(item: dict, textbook_path: str | None,
                 textbook_pages=sorted(set(pages)) or None,
                 targets=targets or None,
             )
-        if has_files or has_links:
-            # материал — приложенный файл или ссылка, их прочитает solve.py
+        if has_files:
             return HomeworkTask(
                 instruction=instruction,
                 status=TaskStatus.READY,

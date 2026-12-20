@@ -145,13 +145,9 @@ async def load_solve_context(task_id: int) -> SolveContext | None:
 
         # Для пересказа не нужны ни вложения, ни картинки страниц: текст
         # параграфа читается отдельно, а PNG-рендер только тратил бы время.
-        files, links = ([], []) if is_retell else await get_materials(
+        files, _ = ([], []) if is_retell else await get_materials(
             session, task.homework_id)
-        materials = [
-            {"kind": "file", "title": f.title, "url": f.url} for f in files
-        ] + [
-            {"kind": "link", "title": link.title, "url": link.url} for link in links
-        ]
+        materials = [{"kind": "file", "title": f.title} for f in files]
         attachment_texts, attachment_images = (
             ([], {}) if is_retell else _attachment_content(files))
         pages = list(task.textbook_pages or [])
