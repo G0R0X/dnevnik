@@ -28,7 +28,7 @@ def preview_text(text: str) -> str:
             formula = match
     if bold or formula:
         text = text[:(bold or formula).start()]
-    elif text and not text[-1].isspace() and not text.endswith(("$", "**", ".", "!", "?")):
+    elif text and not text[-1].isspace() and not text.endswith(("$", "$;", "$,", "$:", "**", ".", "!", "?")):
         end = len(text)
         while end and not text[end - 1].isspace():
             end -= 1
