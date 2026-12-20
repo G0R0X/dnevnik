@@ -248,7 +248,7 @@ def _strip_plan(text: str) -> str:
 
 async def _solve_retell(task_id: int, context: SolveContext,
                         feedback: str | None = None,
-                        previous_answer: str | None = None) -> str:
+                        previous_answer: str | None = None, on_text=None) -> str:
     """Читает текст параграфа и готовит по нему пересказ."""
     if not context.textbook_path or not context.textbook_pages:
         logger.warning("задача %d: пересказ без страниц учебника", task_id)
@@ -267,10 +267,10 @@ async def _solve_retell(task_id: int, context: SolveContext,
                     task_id, context.subject_name, paragraphs, _model_name(),
                     len(context.textbook_pages), text_seconds)
     started = time.perf_counter()
-    answer = await aiclient.generate(
-        build_retell_prompt(context, text, feedback, previous_answer))
+    prompt = build_retell_prompt(context, text, feedback, previous_answer)
+    answer = await _generate_solution(prompt, {}, on_text)
     seconds = time.perf_counter() - started
-    answer = _strip_plan(_clean_answer(answer))
+    answer = _strip_plan(answer)
     if answer:
         # Правка — личная: общий пересказ в `solution` не перезаписываем.
         if not feedback:
@@ -288,7 +288,7 @@ async def _solve_retell(task_id: int, context: SolveContext,
 async def solve_task(task_id: int, targets: list[str] | None = None,
                      feedback: str | None = None,
                      previous_answer: str | None = None,
-                     revision_id: int | None = None) -> str:
+                     revision_id: int | None = None, on_text=None) -> str:
     """Решает задачу по id. targets — решить только часть номеров этой задачи.
 
     `feedback` — замечание ученика: ответ переделывается от `previous_answer`,
@@ -303,17 +303,19 @@ async def solve_task(task_id: int, targets: list[str] | None = None,
     """
     if feedback:
         return await _solve_task(task_id, targets, feedback, previous_answer,
-                                 revision_id)
+                                 revision_id, on_text)
     lock = _task_locks.get(task_id)
     if lock is None:
         lock = _task_locks[task_id] = asyncio.Lock()
     async with lock:
         return await _solve_task(task_id, targets, feedback, previous_answer,
-                                 revision_id)
+                                 revision_id, on_text)
 
 
-async def _generate_solution(prompt, images):
-    if images:
+async def _generate_solution(prompt, images, on_text=None):
+    if on_text:
+        answer = await aiclient.generate_stream(prompt, images, on_text)
+    elif images:
         answer = await aiclient.generate_with_images(prompt, images)
     else:
         answer = await aiclient.generate(prompt)
@@ -366,7 +368,7 @@ async def _complete_solution(task_id, context, targets, answer):
 async def _solve_task(task_id: int, targets: list[str] | None = None,
                       feedback: str | None = None,
                       previous_answer: str | None = None,
-                      revision_id: int | None = None) -> str:
+                      revision_id: int | None = None, on_text=None) -> str:
     context = await load_solve_context(task_id)
     if context is None:
         return ""
@@ -392,7 +394,7 @@ async def _solve_task(task_id: int, targets: list[str] | None = None,
                     len(feedback))
 
     if context.status == TaskStatus.RETELL:
-        return await _solve_retell(task_id, context, feedback, previous_answer)
+        return await _solve_retell(task_id, context, feedback, previous_answer, on_text)
 
     prompt = build_solve_prompt(context, targets, feedback, previous_answer)
     if not feedback:
@@ -400,7 +402,7 @@ async def _solve_task(task_id: int, targets: list[str] | None = None,
                     task_id, context.subject_name, _model_name(), len(targets),
                     ", с картинками" if context.images else "")
     started = time.perf_counter()
-    answer = await _generate_solution(prompt, context.images)
+    answer = await _generate_solution(prompt, context.images, on_text)
     seconds = time.perf_counter() - started
     logger.info("ИИ: %s задачи %d готово за %.1f с, символов %d%s",
                 "перерешение" if feedback else "решение",

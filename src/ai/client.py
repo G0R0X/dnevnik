@@ -49,6 +49,11 @@ class AIClient:
     async def generate_with_images(self, messages, images: dict[str, bytes]) -> str:
         raise NotImplementedError
 
+    async def generate_stream(self, messages, images, on_text):
+        if images:
+            return await self.generate_with_images(messages, images)
+        return await self.generate(messages)
+
 
 class RouterAIClient(AIClient):
     """Клиент RouterAI: один POST на вызов, картинки — data URL в content."""
@@ -64,7 +69,7 @@ class RouterAIClient(AIClient):
         self.temperature = temperature
         self.last_usage: dict = {}
 
-    async def _post(self, payload: dict) -> dict:
+    async def _post(self, payload: dict, on_text=None) -> str:
         if not self.api_key:
             raise RuntimeError(
                 "ROUTERAI_API_KEY не задан — добавь его в .env")
@@ -77,10 +82,48 @@ class RouterAIClient(AIClient):
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(f"{self.base_url}/chat/completions",
                                     headers=headers, json=payload) as response:
-                body = await response.text()
                 if response.status != 200:
-                    raise RuntimeError(f"HTTP {response.status}: {body[:500]}")
-                return json.loads(body)
+                    raise RuntimeError(f"RouterAI HTTP {response.status}")
+                if on_text and response.content_type == "text/event-stream":
+                    return await self._read_stream(response.content, on_text)
+                data = await response.json(content_type=None)
+                self.last_usage = data.get("usage") or {}
+                choice = data["choices"][0]
+                if choice.get("finish_reason") == "content_filter" or choice["message"].get("refusal"):
+                    raise ModelRefusal()
+                if choice.get("finish_reason") == "length":
+                    raise RuntimeError("RouterAI обрезал ответ")
+                return choice["message"]["content"]
+
+    async def _read_stream(self, lines, on_text):
+        parts = []
+        finish = None
+        usage = {}
+        async for line in lines:
+            if not line.startswith(b"data:"):
+                continue
+            raw = line[5:].strip()
+            if raw == b"[DONE]":
+                break
+            if not raw:
+                continue
+            event = json.loads(raw)
+            if event.get("error"):
+                raise RuntimeError("Ошибка потока RouterAI")
+            if event.get("usage"):
+                usage = event["usage"]
+            for choice in event.get("choices", []):
+                delta = choice.get("delta") or {}
+                finish = choice.get("finish_reason") or finish
+                if finish == "content_filter" or delta.get("refusal"):
+                    raise ModelRefusal()
+                if piece := delta.get("content"):
+                    parts.append(piece)
+                    on_text(piece)
+        if finish != "stop":
+            raise RuntimeError(f"Незавершённый ответ RouterAI: {finish}")
+        self.last_usage = usage
+        return "".join(parts)
 
     def _payload(self, messages) -> dict:
         payload = {
@@ -95,14 +138,19 @@ class RouterAIClient(AIClient):
         return payload
 
     async def generate(self, messages) -> str:
-        data = await self._post(self._payload(messages))
-        self.last_usage = data.get("usage") or {}
-        choice = data["choices"][0]
-        if choice.get("finish_reason") == "content_filter" or choice["message"].get("refusal"):
-            raise ModelRefusal()
-        return choice["message"]["content"]
+        return await self._post(self._payload(messages))
 
     async def generate_with_images(self, messages, images: dict[str, bytes]) -> str:
+        return await self.generate(self._with_images(messages, images))
+
+    async def generate_stream(self, messages, images, on_text):
+        if images:
+            messages = self._with_images(messages, images)
+        payload = self._payload(messages)
+        payload.update(stream=True, stream_options={"include_usage": True})
+        return await self._post(payload, on_text)
+
+    def _with_images(self, messages, images):
         """Текст первым, затем картинки data URL (так рекомендует RouterAI)."""
         messages = _as_messages(messages)
         last = dict(messages[-1])
@@ -121,7 +169,7 @@ class RouterAIClient(AIClient):
             })
         last["content"] = parts
         messages[-1] = last
-        return await self.generate(messages)
+        return messages
 
 
 class GigaChatClient(AIClient):

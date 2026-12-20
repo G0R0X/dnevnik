@@ -22,8 +22,10 @@ from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramNe
                                 TelegramRetryAfter, TelegramServerError)
 from aiogram.utils.backoff import BackoffConfig
 from tg.file_cache import file_version, send_attachment
+from tg.formulas import format_fractional_powers
 from tg.pages import page_count, send_page
 from tg.session import BotSession
+from tg.stream import stream_preview
 from tg.transport import POLLING_TIMEOUT, acknowledge
 from aiogram.dispatcher.middlewares.base import BaseMiddleware
 from aiogram.fsm.context import FSMContext
@@ -869,14 +871,6 @@ async def _deliver_rich(message, chat_id, screen, rich, keyboard):
     return action
 
 
-def format_fractional_powers(text: str) -> str:
-    def format_formula(match):
-        return re.sub(r"\^\{\s*([+-]?)\s*(\d+)\s*/\s*(\d+)\s*\}",
-                      r"^{\1\\frac{\2}{\3}}", match[0])
-
-    return re.sub(r"\$\$[^$]+\$\$|\$[^$\n]+\$", format_formula, text)
-
-
 async def _render_answer(message: Message, chat_id: int, screen: int, *,
                          year: int, week: int, day: int, subject_id: int,
                          task_id: int, revision_id: int, text: str) -> None:
@@ -925,6 +919,11 @@ def _is_feedback_rejected(answer: str) -> bool:
     return first_line == promts.FEEDBACK_REJECTED
 
 
+def progress_keyboard(year, week, day, subject_id, task_id):
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="<---", callback_data=f"task:{year}:{week}:{day}:{subject_id}:{task_id}")]])
+
+
 async def _run_answer(message: Message, chat_id: int, screen: int, *,
                       year: int, week: int, day: int, subject_id: int,
                       task_id: int, revision_id: int, is_retell: bool,
@@ -936,10 +935,34 @@ async def _run_answer(message: Message, chat_id: int, screen: int, *,
     `revision` — строка попытки правки: её закрывает этот же вызов, поэтому
     неудачная попытка остаётся в таблице с пустым ответом (лимит её считает).
     """
+    keyboard = progress_keyboard(year, week, day, subject_id, task_id)
+    header = answer_header(year, week, day, subject_id)
+    started = asyncio.get_running_loop().time()
+    first_preview = True
+
+    async def update(text):
+        nonlocal first_preview
+        content = f"## {header}\n\n{text}"
+        if len(content) > 32768 or _is_feedback_rejected(text):
+            return False
+        async with _chat_lock(chat_id):
+            if _screen_version.get(chat_id, 0) != screen or not _is_last(message):
+                return False
+            async with asyncio.timeout(1.5):
+                await message.edit_text(
+                    rich_message=InputRichMessage(markdown=content),
+                    reply_markup=keyboard, parse_mode=None)
+            if first_preview:
+                logger.info("Задача %d: Telegram подтвердил первый фрагмент через %.2f с",
+                            task_id, asyncio.get_running_loop().time() - started)
+                first_preview = False
+        return True
+
     try:
-        answer = await solve_task(
-            task_id, feedback=feedback, previous_answer=previous_answer,
-            revision_id=revision_id or None)
+        async with stream_preview(update) as on_text:
+            answer = await solve_task(
+                task_id, feedback=feedback, previous_answer=previous_answer,
+                revision_id=revision_id or None, on_text=on_text)
     except ModelRefusal:
         answer = promts.FEEDBACK_REJECTED if revision is not None else ""
     except Exception:
@@ -972,9 +995,6 @@ async def _run_answer(message: Message, chat_id: int, screen: int, *,
         note = "Не получилось подготовить пересказ. Попробуй ещё раз."
     else:
         note = "Не получилось решить задание. Попробуй ещё раз."
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-        text="<---",
-        callback_data=f"task:{year}:{week}:{day}:{subject_id}:{task_id}")]])
     async with _chat_lock(chat_id):
         await _deliver_answer(message, chat_id, screen, note, keyboard)
 
@@ -1347,7 +1367,8 @@ async def show_answer(callback: CallbackQuery):
     # Версию экрана запоминаем здесь: по ней видно, ушёл ли ученик, пока
     # считался ИИ (очередь чата этот обработчик не занимает).
     async with _chat_lock(chat_id):
-        message = await _show_text(callback.message, progress)
+        message = await _show_text(callback.message, progress,
+                                   progress_keyboard(year, week, day, subject_id, task_id))
         screen = _screen_version.get(chat_id, 0)
 
     await _run_answer(
@@ -1401,7 +1422,8 @@ async def _run_revision(message: Message, chat_id: int, tg_id: int, *,
             session, task_id, tg_id, comment)
     async with _chat_lock(chat_id):
         progress = await _show_text(
-            message, "Готовлю пересказ…" if is_retell else "Решаю задание…")
+            message, "Готовлю пересказ…" if is_retell else "Решаю задание…",
+            progress_keyboard(year, week, day, subject_id, task_id))
         screen = _screen_version.get(chat_id, 0)
     await _run_answer(
         progress, chat_id, screen, year=year, week=week, day=day,
