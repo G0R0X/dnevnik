@@ -3,7 +3,7 @@ import logging
 import re
 from contextlib import asynccontextmanager
 
-from tg.formulas import format_fractional_powers
+from tg.formulas import format_formulas
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,7 @@ def preview_text(text: str) -> str:
         while end and not text[end - 1].isspace():
             end -= 1
         text = text[:end]
-    return format_fractional_powers(text.rstrip())
+    return format_formulas(text.rstrip())
 
 
 @asynccontextmanager

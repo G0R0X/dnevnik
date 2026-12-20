@@ -22,7 +22,7 @@ from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramNe
                                 TelegramRetryAfter, TelegramServerError)
 from aiogram.utils.backoff import BackoffConfig
 from tg.file_cache import file_version, send_attachment
-from tg.formulas import format_fractional_powers
+from tg.formulas import format_formulas
 from tg.pages import page_count, send_page
 from tg.session import BotSession
 from tg.stream import stream_preview
@@ -880,7 +880,7 @@ async def _render_answer(message: Message, chat_id: int, screen: int, *,
         text = text.removeprefix("rich-html:\n")
         rich = InputRichMessage(html=text)
     else:
-        rich = InputRichMessage(markdown=f"## {header}\n\n{format_fractional_powers(text)}")
+        rich = InputRichMessage(markdown=f"## {header}\n\n{format_formulas(text)}")
     started = asyncio.get_running_loop().time()
     async with _chat_lock(chat_id):
         locked = asyncio.get_running_loop().time()
