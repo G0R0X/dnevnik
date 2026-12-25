@@ -19,9 +19,8 @@ IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 TEXT_LIMIT = 20000
 PDF_IMAGE_PAGE_LIMIT = 6
 
-# Качество JPEG для страницы на экране бота. 85 на скане учебника неотличимо
-# от PNG, зато страница весит 250–350 КБ вместо 1–2 МБ.
-DISPLAY_JPEG_QUALITY = 85
+DISPLAY_DPI = 145
+DISPLAY_JPEG_QUALITY = 80
 
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _X = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -31,11 +30,7 @@ def get_textbook_pages(pdf_path: str, page_numbers: list[int],
                        display: bool = False) -> dict[int, bytes]:
     """Рендерит страницы учебника в картинки.
 
-    `display=True` — для экрана бота: JPEG вместо PNG (в 4–6 раз меньше при тех
-    же пикселях). Telegram всё равно пережимает фото и уменьшает длинную сторону
-    до 1280 px, поэтому PNG на 1–2 МБ уходил впустую, а через медленный прокси
-    не успевал за таймаут отправки. Для ИИ и OCR остаётся PNG: сжатие с
-    потерями может стоить распознавания мелких формул.
+    Для экрана бота используем JPEG, для ИИ и OCR сохраняем PNG в 180 DPI.
     """
     path = Path(pdf_path)
     pages = {}
@@ -43,7 +38,7 @@ def get_textbook_pages(pdf_path: str, page_numbers: list[int],
     with pymupdf.open(path) as document:
         for page_number in set(page_numbers):
             page = document[page_number - 1]
-            pixmap = page.get_pixmap(dpi=180)
+            pixmap = page.get_pixmap(dpi=DISPLAY_DPI if display else 180)
 
             if _is_empty(pixmap):
                 # страница отрендерилась пустой — почти всегда битый JPEG2000-слой
@@ -336,6 +331,13 @@ def last_exercise_page(textbook_path: str) -> int | None:
     return structure["total_pages"] if structure else None
 
 
+def exercise_parts(textbook_path, pages, targets):
+    data = (load_exercises(textbook_path) or {}).get("pages", {})
+    return {item["number"]: item["parts"] for page in pages
+            for item in data.get(str(page), {}).get("items", [])
+            if item.get("parts") and item["number"] in targets}
+
+
 def find_pages_by_targets(textbook_path: str, targets: list[str],
                           unit=None, *, anchors=()) -> tuple[list[int], list[str]]:
     """Ищет страницы с заданиями по готовому индексу, без обращения к ИИ.
@@ -401,6 +403,13 @@ def find_pages_by_targets(textbook_path: str, targets: list[str],
                 nearest = min(distances.values())
                 if nearest <= 4:
                     target_pages = {p for p, d in distances.items() if d <= nearest + 1}
+            if textbook_path.strip("/").startswith("english/") and text.isdecimal():
+                following = str(int(text) + 1)
+                for first in target_pages:
+                    for page in range(first, first + 6):
+                        if any(n == following and not block for n, block in index.get(page, [])):
+                            pages.update(range(first, page))
+                            break
             pages.update(target_pages)
         else:
             missing.append(str(target))

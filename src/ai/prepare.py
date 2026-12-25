@@ -20,6 +20,7 @@ from file_handling.main import (
     BOOKS_DIR,
     find_pages_by_targets,
     get_page_unit_from_index,
+    get_attachment_path,
     get_pages_for_paragraphs,
     get_textbook_pages,
     last_exercise_page,
@@ -44,6 +45,8 @@ def build_analyse_prompt(homework_text: str, subject_name: str, materials: list[
 
 
 _URL = re.compile(r"(?:https?://|www\.)\S+", re.I)
+_UNSPECIFIED_WORDS = re.compile(
+    r"(?:(?:повторить|выучить|учить|вспомнить)\s+)?(?:вок[ао]буляр|лексик[ау]|слова)[.!]?", re.I)
 _PAGES_ONLY = re.compile(r"(?:стр(?:аниц[аы])?|с|p)\.?\s*(\d+(?:\s*[-–—,]\s*\d+)*)\.?", re.I)
 _PLATFORM = re.compile(r"(?:(?:выполнить|решить|пройти)\s+)?(?:задани[ея]\s+)?"
                        r"(?:(?:на|в)\s+)?(?:фгис(?:\s+моя школа)?|моя школа)", re.I)
@@ -249,6 +252,8 @@ async def prepare_homework(homework_id: int, force: bool = False) -> list[Homewo
         textbook_path = (await get_homework_textbook_path(session, homework_id)
                          if subject else None)
         has_files = bool(files)
+        has_pdf = any((path := get_attachment_path(f.id)) and path.suffix.lower() == ".pdf"
+                      for f in files)
         materials = [{"kind": "file", "title": f.title} for f in files]
 
     if not homework_text.strip():
@@ -258,6 +263,9 @@ async def prepare_homework(homework_id: int, force: bool = False) -> list[Homewo
     logger.debug("ДЗ %d (%s): разбор через ИИ, материалов %d, символов %d",
                  homework_id, subject_name, len(materials), len(homework_text))
     tasks_data = await analyse(homework_text, subject_name, materials)
+    if tasks_data and has_pdf and re.search(r"(посмотреть|изучить|прочитать)\s+презентацию", homework_text, re.I):
+        if not any(_presentation(item.get("instruction") or "") for item in tasks_data):
+            tasks_data.insert(0, dict(instruction="Изучить презентацию", status="retell"))
 
     unit = None
     if textbook_path and len(tasks_data) > 1:
@@ -269,7 +277,7 @@ async def prepare_homework(homework_id: int, force: bool = False) -> list[Homewo
     result_tasks: list[HomeworkTask] = []
     for item in tasks_data:
         result = await _resolve_task(
-            item, textbook_path, has_files=has_files, shared_unit=unit)
+            item, textbook_path, has_files=has_files, shared_unit=unit, has_pdf=has_pdf)
         if result is not None:
             result_tasks.extend(_split_retell_task(result, textbook_path))
 
@@ -418,9 +426,14 @@ def indexed_task_pages(textbook_path, pages, targets, instruction, paragraphs=()
     return sorted(set(pages) | set(extra)), missing, unit
 
 
+def _presentation(instruction):
+    return ("платформ" not in instruction.lower()
+            and re.match(r"(посмотреть|изучить|прочитать|пересказать)\s+презентацию", instruction, re.I))
+
+
 async def _resolve_task(item: dict, textbook_path: str | None,
                         has_files: bool = False,
-                        shared_unit: str | None = None) -> HomeworkTask | None:
+                        shared_unit: str | None = None, has_pdf: bool = False) -> HomeworkTask | None:
     instruction = (item.get("instruction") or "").strip()
     if not instruction:
         return None
@@ -439,6 +452,12 @@ async def _resolve_task(item: dict, textbook_path: str | None,
                            for x in (item.get("targets") or [])) if t]
     if not paragraphs and targets:
         paragraphs = _paragraphs_from_targets(targets)
+
+    if not (has_files or pages or paragraphs or targets) and _UNSPECIFIED_WORDS.fullmatch(instruction):
+        status = "not_solvable"
+
+    if has_pdf and _presentation(instruction):
+        return HomeworkTask(instruction=instruction, status=TaskStatus.RETELL)
 
     if status == "retell":
         # Для пересказа нужен именно текст параграфа, поэтому берём весь

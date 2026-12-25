@@ -688,7 +688,7 @@ def fix_failure_screen(year, week, day, subject_id, task_id, revision_id,
                 "Попробуй указать конкретную ошибку или попроси объяснить шаг решения.")
     elif not answer.strip():
         note = "Не удалось получить ответ от ИИ. Попробуй ещё раз позже."
-    elif answer.split() == previous_answer.split():
+    elif format_formulas(answer).split() == format_formulas(previous_answer).split():
         logger.info("задача %d: модель вернула прежний ответ", task_id)
         note = "ИИ вернул тот же текст. Уточни, что именно нужно изменить."
     else:
@@ -939,12 +939,15 @@ async def _run_answer(message: Message, chat_id: int, screen: int, *,
     header = answer_header(year, week, day, subject_id)
     started = asyncio.get_running_loop().time()
     first_preview = True
+    previous_text = " ".join(format_formulas(previous_answer or "").split())
 
     async def update(text):
         nonlocal first_preview
         content = f"## {header}\n\n{text}"
         if len(content) > 32768 or _is_feedback_rejected(text):
             return False
+        if previous_text and previous_text.startswith(" ".join(text.split())):
+            return True
         async with _chat_lock(chat_id):
             if _screen_version.get(chat_id, 0) != screen or not _is_last(message):
                 return False

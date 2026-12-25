@@ -6,6 +6,29 @@ from db.models.homework_tasks import TaskStatus
 BOOK = "test/book"
 
 
+async def test_unspecified_vocabulary_is_not_a_task():
+    for instruction in ("Повторить вокабуляр.", "Выучить слова", "Повторить вокобуляр"):
+        task = await _resolve_task(dict(instruction=instruction, status="ready"), BOOK)
+        assert task.status == TaskStatus.NOT_SOLVABLE
+    task = await _resolve_task(dict(instruction="Повторить слова по теме Food", status="ready"), BOOK)
+    assert task.status == TaskStatus.READY
+
+
+async def test_presentation_retell_requires_pdf():
+    item = dict(instruction="Посмотреть презентацию", status="retell")
+    assert (await _resolve_task(item, None)).status == TaskStatus.NOT_SOLVABLE
+    task = await _resolve_task(item, None, has_files=True, has_pdf=True)
+    assert task.status == TaskStatus.RETELL
+
+
+async def test_english_pages_include_homecoming_and_avoid_internal_numbers():
+    for targets, printed, pdf in [(["14"], [138], [135, 136, 137, 138, 139]),
+                                  (["26", "27"], [148, 149, 150], [145, 146, 147])]:
+        task = await _resolve_task(dict(instruction="Упражнение", status="ready",
+                                        textbook_pages=printed, targets=targets), "/english/1")
+        assert task.textbook_pages == pdf
+
+
 async def test_page_without_instruction_is_view_only():
     task = await _resolve_task({
         "instruction": "Стр.126.",

@@ -89,3 +89,10 @@ def test_failure_screen_explains_refusal():
     revisions = {button.callback_data.split(":")[6]
                  for row in markup.inline_keyboard for button in row}
     assert revisions == {"7"}
+
+
+def test_reformatted_fraction_is_not_a_new_answer():
+    text, markup = tg.fix_failure_screen(
+        2026, 50, 3, 5, 9001, 7, r"Ответ  $\frac{1}{2}$", r"Ответ $\dfrac{1}{2}$")
+    assert "Уточни" in text
+    assert labels(markup) == ["Изменить запрос", "<---"]

@@ -24,6 +24,7 @@ import db.models.subjects         # noqa: F401
 import db.models.study_groups     # noqa: F401
 import db.models.users            # noqa: F401
 import db.models.group_textbooks  # noqa: F401
+import db.models.telegram_files   # noqa: F401
 import db.models.classes          # noqa: F401
 import db.models.accounts         # noqa: F401
 

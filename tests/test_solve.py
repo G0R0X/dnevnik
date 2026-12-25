@@ -1,10 +1,65 @@
 import asyncio
+import json
 from dataclasses import replace
 
 import ai.solve as solve
 from ai import promts
 from ai.solve import SolveContext
 from db.models.homework_tasks import TaskStatus
+
+
+def test_only_requested_textbook_answers_are_used():
+    context = SolveContext("Вычислить", ["4.32", "4.40"], "Алгебра", [],
+                           textbook_path="/algebra/2", homework_text="№4.32, №4.40")
+    prompt = solve.build_solve_prompt(context, ["4.32"])
+    data = json.loads(prompt[1]["content"])
+    assert data["textbook_checks"] == {"4.32": "21"}
+    assert data["homework_text"] == "№4.32, №4.40"
+
+
+async def test_missing_lettered_part(monkeypatch):
+    context = SolveContext("Упр.14", ["14"], "Английский", [], parts={"14": ["A", "B"]})
+    calls = []
+
+    async def complete(prompt, images):
+        assert json.loads(prompt[1]["content"])["parts"] == {"14": ["B"]}
+        calls.append(prompt)
+        return "**B**\nSecond answer"
+
+    monkeypatch.setattr(solve, "_generate_solution", complete)
+    answer = await solve._complete_solution(1, context, ["14"], "**A**\nFirst answer")
+    assert "First answer" in answer and "Second answer" in answer
+    assert await solve._complete_solution(1, context, ["14"], answer) == answer
+    assert len(calls) == 1
+
+
+async def test_retell_uses_attachment_without_book(monkeypatch):
+    context = SolveContext("Изучить презентацию", [], "География", [],
+                           attachment_texts=[{"title": "Урок", "text": "Африка"}])
+
+    async def generate(prompt, images, on_text):
+        assert json.loads(prompt[1]["content"])["text"] == "Африка"
+        return "Пересказ"
+
+    monkeypatch.setattr(solve, "_generate_solution", generate)
+    assert await solve._solve_retell(1, context, feedback="Сократи") == "Пересказ"
+
+
+async def test_physics_retell_includes_original_pages(monkeypatch):
+    context = SolveContext("§56", [], "Физика", [], textbook_path="/physics/1",
+                           textbook_pages=[215])
+
+    async def read(path, pages):
+        return "Формула из OCR"
+
+    async def generate(prompt, images, on_text):
+        assert images == {"page_215.png": b"original"}
+        return "Пересказ"
+
+    monkeypatch.setattr(solve, "get_pages_text", read)
+    monkeypatch.setattr(solve, "_page_images", lambda path, pages: {"page_215.png": b"original"})
+    monkeypatch.setattr(solve, "_generate_solution", generate)
+    assert await solve._solve_retell(1, context, feedback="Сократи") == "Пересказ"
 
 
 def test_feedback_block_and_rejection_marker_agree():

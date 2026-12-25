@@ -97,7 +97,12 @@ def _clean_items(raw: list) -> list[dict]:
         if key in seen:
             continue
         seen.add(key)
-        items.append({"block": block, "number": number})
+        entry = {"block": block, "number": number}
+        if isinstance(item, dict) and isinstance(item.get("parts"), list):
+            parts = [part for part in "ABCD" if part in item["parts"]]
+            if len(parts) >= 2:
+                entry["parts"] = parts
+        items.append(entry)
     return items
 
 

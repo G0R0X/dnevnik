@@ -50,7 +50,7 @@ async def test_incomplete_answer_cannot_be_saved(finish, error):
         await RouterAIClient("test")._read_stream(events(finish), lambda part: None)
 
 
-@pytest.mark.parametrize("case", ["normal", "leave", "failure", "cached"])
+@pytest.mark.parametrize("case", ["normal", "leave", "failure", "cached", "repeat"])
 async def test_delivery_during_generation(monkeypatch, case):
     calls = []
     sent = asyncio.Event()
@@ -70,6 +70,10 @@ async def test_delivery_during_generation(monkeypatch, case):
             return message
 
     async def solve(task_id, on_text, **kwargs):
+        if case == "repeat":
+            on_text(kwargs["previous_answer"])
+            await asyncio.sleep(0.05)
+            return kwargs["previous_answer"]
         if case != "cached":
             on_text("Начало решения. " * 8)
             await asyncio.wait_for(sent.wait(), 1)
@@ -86,8 +90,15 @@ async def test_delivery_during_generation(monkeypatch, case):
             "from": {"id": 123456, "is_bot": True, "first_name": "Test"},
             "text": "Решаю задание…",
         }, context={"bot": bot})
+        options = {}
+        if case == "repeat":
+            options = dict(previous_answer="Старое решение. " * 8, feedback="Проверь", revision=object())
         await tg._run_answer(message, chat, 0, year=2026, week=51, day=1,
-                             subject_id=1, task_id=5, revision_id=0, is_retell=False)
+                             subject_id=1, task_id=5, revision_id=0, is_retell=False, **options)
+    if case == "repeat":
+        assert len(calls) == 1
+        assert "Уточни" in calls[0].text
+        return
     assert len(calls) == (1 if case == "cached" else 2)
     if case != "cached":
         assert calls[0].reply_markup.inline_keyboard[0][0].callback_data == "task:2026:51:1:1:5"

@@ -16,8 +16,6 @@ TIMEOUTS = {
     "deleteMessage": 3,
     "sendMessage": 6,
     "sendRichMessage": 6,
-    "sendPhoto": 15,
-    "editMessageMedia": 15,
     "sendDocument": 90,
 }
 REPEATABLE = {"editMessageText", "editMessageReplyMarkup", "editMessageMedia",
@@ -25,6 +23,14 @@ REPEATABLE = {"editMessageText", "editMessageReplyMarkup", "editMessageMedia",
 
 
 def request_timeout(method, retry=False):
+    if method.__api_method__ == "sendPhoto":
+        return 3 if isinstance(method.photo, str) else 4
+    if method.__api_method__ == "editMessageMedia" and method.media.type == "photo":
+        if isinstance(method.media.media, str):
+            return 5 if retry else 3
+        return 6 if retry else 4
+    if method.__api_method__ == "editMessageMedia":
+        return 15
     if retry and method.__api_method__ in {"editMessageText", "editMessageReplyMarkup", "deleteMessage"}:
         return 6
     if method.__api_method__ == "getUpdates":

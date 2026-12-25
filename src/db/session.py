@@ -6,7 +6,7 @@ import os
 load_dotenv()
 
 url = os.getenv("DATABASE_URL")
-engine = create_async_engine(url)
+engine = create_async_engine(url, pool_pre_ping=True)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 

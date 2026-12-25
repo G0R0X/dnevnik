@@ -1380,7 +1380,11 @@
       "items": [
         {
           "block": null,
-          "number": "14"
+          "number": "14",
+          "parts": [
+            "A",
+            "B"
+          ]
         }
       ]
     },
@@ -1394,32 +1398,7 @@
     },
     "138": {
       "unit": null,
-      "items": [
-        {
-          "block": "B",
-          "number": "1"
-        },
-        {
-          "block": "B",
-          "number": "2"
-        },
-        {
-          "block": "B",
-          "number": "3"
-        },
-        {
-          "block": "B",
-          "number": "4"
-        },
-        {
-          "block": "B",
-          "number": "5"
-        },
-        {
-          "block": "B",
-          "number": "6"
-        }
-      ]
+      "items": []
     },
     "139": {
       "unit": null,
@@ -1485,7 +1464,11 @@
         },
         {
           "block": null,
-          "number": "26"
+          "number": "26",
+          "parts": [
+            "A",
+            "B"
+          ]
         }
       ]
     },
@@ -1494,15 +1477,12 @@
       "items": [
         {
           "block": null,
-          "number": "B"
-        },
-        {
-          "block": null,
-          "number": "17 A"
-        },
-        {
-          "block": null,
-          "number": "17 B"
+          "number": "27",
+          "parts": [
+            "A",
+            "B",
+            "C"
+          ]
         }
       ]
     },
@@ -1515,7 +1495,11 @@
         },
         {
           "block": null,
-          "number": "29"
+          "number": "29",
+          "parts": [
+            "A",
+            "B"
+          ]
         }
       ]
     },
@@ -1640,46 +1624,6 @@
     "162": {
       "unit": null,
       "items": [
-        {
-          "block": null,
-          "number": "19"
-        },
-        {
-          "block": null,
-          "number": "20"
-        },
-        {
-          "block": null,
-          "number": "21"
-        },
-        {
-          "block": null,
-          "number": "22"
-        },
-        {
-          "block": null,
-          "number": "23"
-        },
-        {
-          "block": null,
-          "number": "24"
-        },
-        {
-          "block": null,
-          "number": "25"
-        },
-        {
-          "block": null,
-          "number": "26"
-        },
-        {
-          "block": null,
-          "number": "27"
-        },
-        {
-          "block": null,
-          "number": "28"
-        },
         {
           "block": null,
           "number": "46"

@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ai import promts
 from ai.client import aiclient
@@ -16,6 +16,8 @@ from db.models.homework_tasks import TaskStatus
 from db.session import SessionLocal
 from file_handling.main import (
     BOOKS_DIR,
+    exercise_parts,
+    load_structure,
     get_attachment_path,
     get_textbook_pages,
     limit_attachment_text,
@@ -60,6 +62,8 @@ class SolveContext:
     attachment_images: dict[str, bytes] = field(default_factory=dict)
     attachment_texts: list[dict] = field(default_factory=list)
     solution: str | None = None
+    homework_text: str = ""
+    parts: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def images(self) -> dict[str, bytes]:
@@ -105,6 +109,16 @@ def build_solve_prompt(context: SolveContext, targets: list[str],
         "targets": targets,
         "materials": context.materials,
     }
+    if context.homework_text and context.homework_text != context.instruction:
+        user_data["homework_text"] = context.homework_text
+    if context.parts:
+        user_data["parts"] = {n: context.parts[n] for n in targets if n in context.parts}
+    if context.textbook_path and targets:
+        structure = load_structure(context.textbook_path) or {}
+        checks = {n: values[n] for values in structure.get("answer_pages", {}).values()
+                  for n in targets if n in values}
+        if checks:
+            user_data["textbook_checks"] = checks
     if context.attachment_texts:
         user_data["attachments"] = context.attachment_texts
     return _with_feedback([
@@ -143,13 +157,11 @@ async def load_solve_context(task_id: int) -> SolveContext | None:
         textbook_path = await get_homework_textbook_path(session, homework.id)
         is_retell = task.status == TaskStatus.RETELL
 
-        # Для пересказа не нужны ни вложения, ни картинки страниц: текст
-        # параграфа читается отдельно, а PNG-рендер только тратил бы время.
-        files, _ = ([], []) if is_retell else await get_materials(
+        book_retell = is_retell and bool(task.textbook_pages)
+        files, _ = ([], []) if book_retell else await get_materials(
             session, task.homework_id)
         materials = [{"kind": "file", "title": f.title} for f in files]
-        attachment_texts, attachment_images = (
-            ([], {}) if is_retell else _attachment_content(files))
+        attachment_texts, attachment_images = _attachment_content(files)
         pages = list(task.textbook_pages or [])
         if not is_retell and textbook_path and task.targets:
             pages, missing, _ = indexed_task_pages(
@@ -157,10 +169,16 @@ async def load_solve_context(task_id: int) -> SolveContext | None:
             if missing:
                 logger.warning("Задача %d: в индексе не найдено номеров %d из %d",
                                task_id, len(missing), len(task.targets))
+        parts = {}
+        specific_part = re.search(r"\d+\s*[(.]?\s*[a-dа-г]\b|подпункт|част[ьи]", task.instruction, re.I)
+        if textbook_path and task.targets and not specific_part:
+            parts = exercise_parts(textbook_path, pages, task.targets)
         page_images = {} if is_retell else _page_images(textbook_path, pages)
 
         return SolveContext(
             instruction=task.instruction,
+            homework_text=re.sub(r"(?:https?://|www\.)\S+", "", homework.text, flags=re.I).strip(),
+            parts=parts,
             targets=list(task.targets or []),
             subject_name=subject.name_ru if subject else "",
             materials=materials,
@@ -250,15 +268,17 @@ async def _solve_retell(task_id: int, context: SolveContext,
                         feedback: str | None = None,
                         previous_answer: str | None = None, on_text=None) -> str:
     """Читает текст параграфа и готовит по нему пересказ."""
-    if not context.textbook_path or not context.textbook_pages:
-        logger.warning("задача %d: пересказ без страниц учебника", task_id)
-        return ""
-
-    paragraphs = ", ".join(f"§{p}" for p in context.textbook_paragraphs) or "параграф"
+    paragraphs = ", ".join(f"§{p}" for p in context.textbook_paragraphs) or "материал"
     started = time.perf_counter()
-    text = await get_pages_text(context.textbook_path, context.textbook_pages)
+    images = context.attachment_images
+    if context.textbook_path and context.textbook_pages:
+        text = await get_pages_text(context.textbook_path, context.textbook_pages)
+        if context.textbook_path.strip("/").startswith("physics/") and len(context.textbook_pages) <= 6:
+            images = _page_images(context.textbook_path, context.textbook_pages)
+    else:
+        text = "\n\n".join(item["text"] for item in context.attachment_texts)
     text_seconds = time.perf_counter() - started
-    if not text.strip():
+    if not text.strip() and not images:
         logger.warning("задача %d: не удалось получить текст параграфа", task_id)
         return ""
 
@@ -268,7 +288,7 @@ async def _solve_retell(task_id: int, context: SolveContext,
                     len(context.textbook_pages), text_seconds)
     started = time.perf_counter()
     prompt = build_retell_prompt(context, text, feedback, previous_answer)
-    answer = await _generate_solution(prompt, {}, on_text)
+    answer = await _generate_solution(prompt, images, on_text)
     seconds = time.perf_counter() - started
     answer = _strip_plan(answer)
     if answer:
@@ -339,7 +359,39 @@ def _numbered_sections(answer, targets):
             if any(line.strip() for line in lines[1:])}
 
 
+def _part_labels(section):
+    return set(re.findall(r"(?m)^[ \t]*\**(?:№?\s*\d+[.)]\s*)?([A-D])(?:\*\*|[.)])", section))
+
+
 async def _complete_solution(task_id, context, targets, answer):
+    answer = await _complete_numbers(task_id, context, targets, answer)
+    if not answer or not context.parts:
+        return answer
+    sections = _numbered_sections(answer, {normalize_target(t) for t in targets})
+    for number, parts in context.parts.items():
+        if number not in targets:
+            continue
+        section = answer if len(targets) == 1 else sections.get(normalize_target(number), "")
+        present = _part_labels(section)
+        missing = [part for part in parts if part not in present]
+        if not present or not missing:
+            continue
+        partial = replace(context, parts={number: missing})
+        prompt = build_solve_prompt(partial, [number])
+        prompt[0]["content"] += "\nВыполни только пропущенные части " + ", ".join(missing)
+        try:
+            extra = await _generate_solution(prompt, context.images)
+        except Exception:
+            logger.exception("Задача %d: не удалось дополнить подпункты", task_id)
+            continue
+        if _part_labels(extra) == set(missing):
+            answer += f"\n\n**№ {number} (продолжение)**\n{extra}"
+        else:
+            logger.warning("Задача %d: не удалось подтвердить подпункты", task_id)
+    return answer
+
+
+async def _complete_numbers(task_id, context, targets, answer):
     numbers = {normalize_target(t): t for t in targets}
     if len(numbers) < 2 or len(numbers) != len(targets) or not answer:
         return answer
