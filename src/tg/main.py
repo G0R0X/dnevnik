@@ -16,11 +16,13 @@ import logging
 import re
 import uuid
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import InputRichMessage
+from aiogram.types import BotCommandScopeChat, InputRichMessage
 from aiogram.types import Update, ErrorEvent, Message, InlineKeyboardButton, InlineKeyboardMarkup, CallbackQuery, BotCommand
 from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramNetworkError,
                                 TelegramRetryAfter, TelegramServerError)
 from aiogram.utils.backoff import BackoffConfig
+from tg.admin import PERIODS, SECTIONS, admin_screen
+from tg.diagnostics import ADMIN_ID, LOG_TAB, server_screen
 from tg.file_cache import file_version, send_attachment
 from tg.formulas import format_formulas
 from tg.pages import page_count, send_page
@@ -1091,6 +1093,35 @@ async def start(message: Message, state: FSMContext):
                     parse_mode="HTML")
 
 
+async def show_admin(message, user_id, section, period, state):
+    if (user_id != ADMIN_ID or not isinstance(message, Message)
+            or message.chat.type != "private" or message.chat.id != ADMIN_ID):
+        return
+    if period not in PERIODS:
+        return
+    if section not in SECTIONS and section != "server" and not LOG_TAB.fullmatch(section):
+        return
+    await state.clear()
+    if section == "server":
+        text, markup = await server_screen(period)
+    else:
+        text, markup = await asyncio.to_thread(admin_screen, section, period, subject_names)
+    await _show_text(message, text, markup)
+
+
+@dp.message(Command("admin"))
+async def admin_command(message: Message, state: FSMContext):
+    if message.from_user:
+        await show_admin(message, message.from_user.id, "home", "7", state)
+
+
+@dp.callback_query(F.data.startswith("admin:"))
+async def admin_callback(callback: CallbackQuery, state: FSMContext):
+    parts = callback.data.split(":")
+    if len(parts) == 3:
+        await show_admin(callback.message, callback.from_user.id, parts[1], parts[2], state)
+
+
 @dp.message(Command("settings"))
 async def settings_command(message: Message, state: FSMContext):
     await state.clear()
@@ -1587,10 +1618,16 @@ async def main():
     await load_subject_names()
     async with bot.context():
         try:
-            await bot.set_my_commands([
+            commands = [
                 BotCommand(command="start", description="Открыть дневник"),
                 BotCommand(command="settings", description="Изменить класс"),
-            ])
+            ]
+            await bot.set_my_commands(commands)
+            await bot.set_my_commands(
+                [*commands, BotCommand(command="admin", description="Панель администратора")],
+                scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+        except TelegramBadRequest as error:
+            logger.warning("Не удалось обновить меню команд: %s", error.message)
         except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter):
             logger.warning("Не удалось обновить меню команд")
 
