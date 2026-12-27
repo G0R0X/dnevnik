@@ -1623,9 +1623,7 @@ async def main():
                 BotCommand(command="settings", description="Изменить класс"),
             ]
             await bot.set_my_commands(commands)
-            await bot.set_my_commands(
-                [*commands, BotCommand(command="admin", description="Панель администратора")],
-                scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+            await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=ADMIN_ID))
         except TelegramBadRequest as error:
             logger.warning("Не удалось обновить меню команд: %s", error.message)
         except (TelegramNetworkError, TelegramServerError, TelegramRetryAfter):
